@@ -307,6 +307,13 @@ CREATE TABLE IF NOT EXISTS agent_configurations (
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   agent_id UUID NOT NULL UNIQUE REFERENCES ai_agents(id) ON DELETE CASCADE,
   model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+  fallback_model TEXT NOT NULL DEFAULT 'gemini-3.1-flash-lite',
+  key_pool_mode TEXT NOT NULL DEFAULT 'all_eligible' CHECK (key_pool_mode IN ('all_eligible', 'specific_keys')),
+  assigned_key_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+  max_retries INTEGER NOT NULL DEFAULT 2,
+  retry_backoff_ms INTEGER NOT NULL DEFAULT 1200,
+  last_model_check_status TEXT NOT NULL DEFAULT 'unverified',
+  last_model_checked_at TIMESTAMPTZ,
   system_instructions TEXT NOT NULL,
   temperature REAL NOT NULL DEFAULT 0.4,
   thinking_level TEXT NOT NULL DEFAULT 'LOW',
@@ -397,6 +404,60 @@ CREATE TABLE IF NOT EXISTS learning_insights (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 25. Multi-Gemini API Keys (AES-256-GCM encrypted at rest)
+CREATE TABLE IF NOT EXISTS gemini_api_keys (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  key_enc TEXT NOT NULL,
+  key_fingerprint TEXT NOT NULL,
+  key_hint TEXT NOT NULL,
+  google_cloud_project TEXT NOT NULL DEFAULT '',
+  is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  status TEXT NOT NULL DEFAULT 'untested' CHECK (status IN ('untested', 'active', 'rate_limited', 'error', 'disabled')),
+  supported_models JSONB NOT NULL DEFAULT '[]'::jsonb,
+  last_error TEXT NOT NULL DEFAULT '',
+  last_tested_at TIMESTAMPTZ,
+  request_count INTEGER NOT NULL DEFAULT 0,
+  success_count INTEGER NOT NULL DEFAULT 0,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  rate_limit_count INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (organization_id, key_fingerprint)
+);
+
+-- 26. Gemini Rate-Limit & Cooldown Tracker (Scoped by project_scope + model)
+CREATE TABLE IF NOT EXISTS gemini_rate_limits (
+  id TEXT PRIMARY KEY,
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  project_scope TEXT NOT NULL,
+  model TEXT NOT NULL,
+  cooldown_until TIMESTAMPTZ,
+  consecutive_errors INTEGER NOT NULL DEFAULT 0,
+  last_status_code INTEGER,
+  last_error TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (organization_id, project_scope, model)
+);
+
+-- 27. Gemini API Usage Telemetry Logs
+CREATE TABLE IF NOT EXISTS gemini_usage_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  key_id TEXT,
+  key_name TEXT NOT NULL,
+  google_cloud_project TEXT NOT NULL DEFAULT '',
+  agent_slug TEXT NOT NULL,
+  model TEXT NOT NULL,
+  operation TEXT NOT NULL DEFAULT 'generateContent',
+  status TEXT NOT NULL CHECK (status IN ('success', 'rate_limited', 'unavailable', 'error')),
+  http_status INTEGER,
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Indexes for high-throughput queries
 CREATE INDEX IF NOT EXISTS idx_leads_org_status ON leads (organization_id, outreach_status, research_status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_due ON scheduled_emails (status, scheduled_for_utc);
@@ -406,6 +467,9 @@ CREATE INDEX IF NOT EXISTS idx_suppression_org_email ON suppression_records (org
 CREATE INDEX IF NOT EXISTS idx_background_jobs_pending ON background_jobs (status, run_at);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_org ON activity_logs (organization_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_learning_insights_org ON learning_insights (organization_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_gemini_keys_org ON gemini_api_keys (organization_id, is_enabled);
+CREATE INDEX IF NOT EXISTS idx_gemini_rate_limits_org ON gemini_rate_limits (organization_id, project_scope, model);
+CREATE INDEX IF NOT EXISTS idx_gemini_usage_logs_org_created ON gemini_usage_logs (organization_id, created_at DESC);
 
 -- Vector similarity search helper for pgvector
 CREATE OR REPLACE FUNCTION match_knowledge_embeddings (
@@ -456,3 +520,6 @@ ALTER TABLE activity_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE application_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE learning_insights ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gemini_api_keys ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gemini_rate_limits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gemini_usage_logs ENABLE ROW LEVEL SECURITY;

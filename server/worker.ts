@@ -187,7 +187,8 @@ async function processDueJobs(): Promise<number> {
   let processed = 0;
 
   for (const job of jobs) {
-    await db.updateJob(job.id, { status: 'running', locked_at: nowUtc });
+    const claimed = await db.claimBackgroundJob(job.id);
+    if (!claimed) continue;
     broadcastToOrg(job.organization_id, 'job:updated', { id: job.id, job_type: job.job_type, status: 'running' });
 
     try {
@@ -244,7 +245,8 @@ async function processDueEmails(): Promise<number> {
 
   for (let i = 0; i < due.length; i++) {
     const emailRow = due[i];
-    await db.updateScheduledEmail(emailRow.id, { status: 'processing' });
+    const claimed = await db.claimScheduledEmail(emailRow.id);
+    if (!claimed) continue;
 
     try {
       const campaign = await db.getCampaign(emailRow.organization_id, emailRow.campaign_id);

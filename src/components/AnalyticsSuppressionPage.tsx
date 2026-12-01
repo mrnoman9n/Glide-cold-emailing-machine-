@@ -1,8 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { Brain, Plus, ShieldBan, Sparkles, Trash2 } from 'lucide-react';
+import { Activity, Brain, Info, Plus, ShieldBan, Sparkles, Trash2 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
-import type { LearningInsight, OverviewResponse, SuppressionRecord, VariantPerformance } from '../types.ts';
+import type {
+  GeminiUsageResponse,
+  LearningInsight,
+  OverviewResponse,
+  SuppressionRecord,
+  VariantPerformance,
+} from '../types.ts';
 
 export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
   const [optimizing, setOptimizing] = useState(false);
@@ -12,21 +18,26 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
   } | null>(null);
   const [learnedRules, setLearnedRules] = useState<LearningInsight[]>([]);
   const [variantStats, setVariantStats] = useState<VariantPerformance[]>([]);
+  const [geminiUsage, setGeminiUsage] = useState<GeminiUsageResponse | null>(null);
   const [runningAutoLearn, setRunningAutoLearn] = useState(false);
   const [errMsg, setErrMsg] = useState('');
 
-  const loadLearning = async () => {
+  const loadAnalyticsPanels = async () => {
     try {
-      const res = await apiFetch<{ insights: LearningInsight[]; variantStats: VariantPerformance[] }>('/api/learning');
-      setLearnedRules(res.insights);
-      setVariantStats(res.variantStats);
+      const [learnRes, usageRes] = await Promise.all([
+        apiFetch<{ insights: LearningInsight[]; variantStats: VariantPerformance[] }>('/api/learning'),
+        apiFetch<GeminiUsageResponse>('/api/gemini-usage'),
+      ]);
+      setLearnedRules(learnRes.insights);
+      setVariantStats(learnRes.variantStats);
+      setGeminiUsage(usageRes);
     } catch {
       // handled on demand
     }
   };
 
   useEffect(() => {
-    loadLearning();
+    loadAnalyticsPanels();
   }, [data]);
 
   const runAnalysis = async () => {
@@ -38,6 +49,7 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
         insights: Array<{ area: string; finding: string; recommendation: string }>;
       }>('/api/analytics/optimize', { method: 'POST' });
       setInsights(res);
+      await loadAnalyticsPanels();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Optimization analysis failed.');
     } finally {
@@ -56,6 +68,7 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
       }>('/api/learning/run', { method: 'POST' });
       setLearnedRules(res.insights);
       setVariantStats(res.variantStats);
+      await loadAnalyticsPanels();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Auto-learning cycle failed.');
     } finally {
@@ -80,9 +93,9 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold text-white tracking-tight">Analytics & Optimization</h1>
+          <h1 className="text-xl font-semibold text-white tracking-tight">Analytics, API Telemetry & Optimization</h1>
           <p className="text-sm text-slate-400 mt-0.5">
-            Real delivery, reply, bounce, and mailbox performance plus AI Optimization Agent diagnostics.
+            Real delivery, reply, A/B copy performance, Gemini API key telemetry, and AI Optimization diagnostics.
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -123,6 +136,176 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
           )}
         </div>
       )}
+
+      {/* Gemini API Usage & Rate-Limit Dashboard */}
+      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-blue-400" />
+            <h2 className="text-sm font-semibold text-white">Gemini API Usage Dashboard</h2>
+          </div>
+          <span className="text-[11px] font-mono text-slate-400">
+            Source: Local App Telemetry (Last 7 days: {geminiUsage?.summary.total7d ?? 0} requests)
+          </span>
+        </div>
+
+        {/* Honest Telemetry vs Google-Reported Quota Notice */}
+        <div className="flex items-start gap-2.5 text-xs bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 text-slate-300">
+          <Info className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
+          <div className="leading-relaxed">
+            <span className="font-medium text-white">Local Tracked Usage vs Google Quota: </span>
+            {geminiUsage?.quotaInfo.explanation ||
+              'Counts reflect requests tracked by GLIDE AI. Google Gemini Developer API responses do not return remaining RPM/RPD quota headers.'}
+          </div>
+        </div>
+
+        {/* KPI Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
+            <div className="text-slate-400">Requests Today</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-white mt-1">
+              {geminiUsage?.summary.requestsToday ?? 0}
+            </div>
+          </div>
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
+            <div className="text-slate-400">Successful Today</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-emerald-400 mt-1">
+              {geminiUsage?.summary.successToday ?? 0}
+            </div>
+          </div>
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
+            <div className="text-slate-400">Failed Today</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-rose-400 mt-1">
+              {geminiUsage?.summary.failedToday ?? 0}
+            </div>
+          </div>
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
+            <div className="text-slate-400">429 Rate Limits</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-amber-400 mt-1">
+              {geminiUsage?.summary.rateLimits429Today ?? 0}
+            </div>
+          </div>
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
+            <div className="text-slate-400">Avg Latency</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-slate-200 mt-1">
+              {geminiUsage?.summary.avgLatencyMsToday ?? 0}ms
+            </div>
+          </div>
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
+            <div className="text-slate-400">Remaining Quota</div>
+            <div className="text-xs font-mono font-medium text-slate-400 mt-2">
+              Not exposed by API
+            </div>
+          </div>
+        </div>
+
+        {/* Breakdowns: By Agent, By Model, By Google Cloud Project */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
+          <div className="border border-slate-800/70 rounded-lg p-3.5 bg-[#060913]/60">
+            <div className="font-semibold text-slate-200 mb-2.5">Requests by AI Agent</div>
+            {!geminiUsage?.byAgent.length ? (
+              <div className="text-slate-500 py-4 text-center">No agent calls recorded yet.</div>
+            ) : (
+              <div className="divide-y divide-slate-800/60">
+                {geminiUsage.byAgent.map((a) => (
+                  <div key={a.agent_slug} className="py-2 flex items-center justify-between gap-2">
+                    <span className="font-mono text-slate-300 capitalize">{a.agent_slug.replace(/_/g, ' ')}</span>
+                    <span className="font-mono tabular-nums text-slate-200">
+                      {a.requests_today} today · <span className="text-slate-400">{a.total_7d} 7d</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="border border-slate-800/70 rounded-lg p-3.5 bg-[#060913]/60">
+            <div className="font-semibold text-slate-200 mb-2.5">Requests by Model</div>
+            {!geminiUsage?.byModel.length ? (
+              <div className="text-slate-500 py-4 text-center">No model usage recorded yet.</div>
+            ) : (
+              <div className="divide-y divide-slate-800/60">
+                {geminiUsage.byModel.map((m) => (
+                  <div key={m.model} className="py-2 flex items-center justify-between gap-2">
+                    <span className="font-mono text-blue-400 truncate">{m.model}</span>
+                    <span className="font-mono tabular-nums text-slate-200 shrink-0">
+                      {m.requests_today} today · <span className="text-amber-400">{m.rate_limits_today} 429</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="border border-slate-800/70 rounded-lg p-3.5 bg-[#060913]/60">
+            <div className="font-semibold text-slate-200 mb-2.5">Requests by Google Cloud Project</div>
+            {!geminiUsage?.byProject.length ? (
+              <div className="text-slate-500 py-4 text-center">No project usage recorded yet.</div>
+            ) : (
+              <div className="divide-y divide-slate-800/60">
+                {geminiUsage.byProject.map((p) => (
+                  <div key={p.project} className="py-2 flex items-center justify-between gap-2">
+                    <span className="font-mono text-slate-300 truncate">{p.project}</span>
+                    <span className="font-mono tabular-nums text-slate-200 shrink-0">
+                      {p.requests_today} today · <span className="text-rose-400">{p.failed_today} err</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Per-Key Usage Table */}
+        <div className="overflow-x-auto border border-slate-800/70 rounded-lg">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-800/80 text-slate-400 bg-[#060913]/70">
+                <th className="py-2.5 px-3 font-medium">API Key</th>
+                <th className="py-2.5 px-3 font-medium">Project</th>
+                <th className="py-2.5 px-3 font-medium">Status</th>
+                <th className="py-2.5 px-3 font-medium text-right">Today</th>
+                <th className="py-2.5 px-3 font-medium text-right">Total</th>
+                <th className="py-2.5 px-3 font-medium text-right">Success</th>
+                <th className="py-2.5 px-3 font-medium text-right">Errors</th>
+                <th className="py-2.5 px-3 font-medium text-right">429s</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60">
+              {!geminiUsage?.byKey.length ? (
+                <tr>
+                  <td colSpan={8} className="py-6 text-center text-slate-500">
+                    No Gemini API keys configured yet.
+                  </td>
+                </tr>
+              ) : (
+                geminiUsage.byKey.map((k) => (
+                  <tr key={k.id}>
+                    <td className="py-2.5 px-3">
+                      <span className="font-medium text-slate-200">{k.name}</span>
+                      <span className="font-mono text-slate-500 ml-2">{k.key_hint}</span>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-slate-400">{k.google_cloud_project}</td>
+                    <td className="py-2.5 px-3 capitalize text-slate-300">
+                      {k.status.replace('_', ' ')}
+                      {k.active_cooldowns.length > 0 && (
+                        <span className="text-amber-400 ml-1.5 font-mono text-[11px]">
+                          ({k.active_cooldowns.length} cooldown)
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200">{k.requests_today}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300">{k.total_requests}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400">{k.success_count}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-rose-400">{k.error_count}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-400">{k.rate_limit_count}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Reply Classification Distribution */}

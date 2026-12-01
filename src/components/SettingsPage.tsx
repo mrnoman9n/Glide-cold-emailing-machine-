@@ -1,6 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, Database, Play, Save, ShieldCheck, UserPlus, Webhook } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  Database,
+  KeyRound,
+  Play,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Trash2,
+  UserPlus,
+  Webhook,
+} from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import type { SafeGeminiApiKey } from '../types.ts';
 
 interface SettingsPayload {
   settings: {
@@ -28,8 +41,28 @@ interface SettingsPayload {
   }>;
 }
 
+interface GeminiKeysPayload {
+  keys: SafeGeminiApiKey[];
+  envKeyConfigured: boolean;
+  envKeyId: string;
+  envKeyHint: string | null;
+  projectMetadataNote: string;
+}
+
 export function SettingsPage() {
   const [data, setData] = useState<SettingsPayload | null>(null);
+  const [geminiKeysData, setGeminiKeysData] = useState<GeminiKeysPayload | null>(null);
+
+  const [newKeyName, setNewKeyName] = useState('');
+  const [newKeySecret, setNewKeySecret] = useState('');
+  const [newKeyProject, setNewKeyProject] = useState('');
+  const [autoTestKey, setAutoTestKey] = useState(true);
+  const [addingKey, setAddingKey] = useState(false);
+  const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
+  const [editingProjectKeyId, setEditingProjectKeyId] = useState<string | null>(null);
+  const [editingProjectValue, setEditingProjectValue] = useState('');
+  const [expandedModelsKeyId, setExpandedModelsKeyId] = useState<string | null>(null);
+
   const [defaultTz, setDefaultTz] = useState('America/New_York');
   const [defaultLimit, setDefaultLimit] = useState(40);
   const [winStart, setWinStart] = useState('08:30');
@@ -51,8 +84,12 @@ export function SettingsPage() {
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const load = async () => {
-    const res = await apiFetch<SettingsPayload>('/api/settings');
+    const [res, keysRes] = await Promise.all([
+      apiFetch<SettingsPayload>('/api/settings'),
+      apiFetch<GeminiKeysPayload>('/api/gemini-keys'),
+    ]);
     setData(res);
+    setGeminiKeysData(keysRes);
     setDefaultTz(res.settings.default_timezone);
     setDefaultLimit(res.settings.default_daily_limit);
     setWinStart(res.settings.sending_window_start);
@@ -63,6 +100,105 @@ export function SettingsPage() {
   useEffect(() => {
     load();
   }, []);
+
+  const handleAddGeminiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newKeyName.trim() || !newKeySecret.trim()) return;
+    setAddingKey(true);
+    setBanner(null);
+    try {
+      const res = await apiFetch<{
+        key: SafeGeminiApiKey;
+        testResult?: { ok: boolean; message: string };
+      }>('/api/gemini-keys', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newKeyName.trim(),
+          apiKey: newKeySecret.trim(),
+          google_cloud_project: newKeyProject.trim(),
+          autoTest: autoTestKey,
+        }),
+      });
+      setNewKeyName('');
+      setNewKeySecret('');
+      setNewKeyProject('');
+      await load();
+      if (res.testResult) {
+        setBanner({
+          type: res.testResult.ok ? 'ok' : 'err',
+          text: res.testResult.ok
+            ? `Added "${res.key.name}" (${res.key.key_hint}): ${res.testResult.message}`
+            : `Saved "${res.key.name}" (${res.key.key_hint}), but test failed: ${res.testResult.message}`,
+        });
+      } else {
+        setBanner({ type: 'ok', text: `Gemini API key "${res.key.name}" saved encrypted.` });
+      }
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to add Gemini API key.' });
+    } finally {
+      setAddingKey(false);
+    }
+  };
+
+  const handleTestGeminiKey = async (id: string) => {
+    setTestingKeyId(id);
+    setBanner(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string; key: SafeGeminiApiKey }>(
+        `/api/gemini-keys/${id}/test`,
+        { method: 'POST' }
+      );
+      await load();
+      setBanner({
+        type: res.ok ? 'ok' : 'err',
+        text: `${res.key?.name || 'Key'}: ${res.message}`,
+      });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Key test failed.' });
+    } finally {
+      setTestingKeyId(null);
+    }
+  };
+
+  const handleToggleGeminiKey = async (k: SafeGeminiApiKey) => {
+    setBanner(null);
+    try {
+      await apiFetch(`/api/gemini-keys/${k.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_enabled: !k.is_enabled }),
+      });
+      await load();
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to toggle key.' });
+    }
+  };
+
+  const handleSaveProjectLabel = async (id: string) => {
+    setBanner(null);
+    try {
+      await apiFetch(`/api/gemini-keys/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ google_cloud_project: editingProjectValue.trim() }),
+      });
+      setEditingProjectKeyId(null);
+      setEditingProjectValue('');
+      await load();
+      setBanner({ type: 'ok', text: 'Updated Google Cloud Project grouping.' });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to update project.' });
+    }
+  };
+
+  const handleDeleteGeminiKey = async (k: SafeGeminiApiKey) => {
+    setBanner(null);
+    try {
+      await apiFetch(`/api/gemini-keys/${k.id}`, { method: 'DELETE' });
+      await load();
+      setBanner({ type: 'ok', text: `Removed Gemini API key "${k.name}".` });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to remove key.' });
+    }
+  };
 
   const handleSaveGeneral = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -164,12 +300,19 @@ export function SettingsPage() {
     }
   };
 
+  const keys = geminiKeysData?.keys || [];
+  const projectCounts = keys.reduce<Record<string, number>>((acc, k) => {
+    const p = k.google_cloud_project.trim().toLowerCase();
+    if (p) acc[p] = (acc[p] || 0) + 1;
+    return acc;
+  }, {});
+
   return (
     <div className="space-y-6 max-w-5xl">
       <div>
         <h1 className="text-xl font-semibold text-white tracking-tight">Settings & Infrastructure</h1>
         <p className="text-sm text-slate-400 mt-0.5">
-          Configure Supabase PostgreSQL, Firecrawl website research, Discord webhooks, sending defaults, and team access.
+          Manage Multi-Gemini API keys, rotation pools, Supabase PostgreSQL, Firecrawl, Discord webhooks, and team access.
         </p>
       </div>
 
@@ -193,12 +336,16 @@ export function SettingsPage() {
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
           <div className="border border-slate-800/70 rounded-lg p-3.5">
-            <div className="text-slate-400">Google Gemini API</div>
+            <div className="text-slate-400">Google Gemini API Pool</div>
             <div className={`mt-1 font-medium ${data?.settings.geminiConfigured ? 'text-emerald-400' : 'text-amber-400'}`}>
-              {data?.settings.geminiConfigured ? 'Ready via server secret' : 'Missing GEMINI_API_KEY secret'}
+              {data?.settings.geminiConfigured
+                ? `${keys.filter((k) => k.is_enabled).length} workspace key(s)${
+                    geminiKeysData?.envKeyConfigured ? ' + env fallback ready' : ' active'
+                  }`
+                : 'No enabled Gemini API key configured'}
             </div>
             <div className="text-[11px] text-slate-500 mt-1">
-              Swap or upgrade keys anytime in AI Studio Settings → Secrets.
+              Encrypted server-side with AES-256-GCM; never exposed to browser clients.
             </div>
           </div>
           <div className="border border-slate-800/70 rounded-lg p-3.5">
@@ -213,6 +360,286 @@ export function SettingsPage() {
               {data?.settings.database.driver === 'supabase' ? 'Supabase PostgreSQL + pgvector' : 'Local SQLite (Persistent)'}
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Gemini API Key Management */}
+      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-5 text-xs">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <KeyRound className="w-4 h-4 text-blue-400" />
+              <h2>Gemini API Key Management</h2>
+            </div>
+            <p className="text-slate-400 mt-1 max-w-3xl leading-relaxed">
+              Connect multiple Gemini API keys from Google AI Studio across separate Google Cloud projects. Requests rotate across eligible keys and automatically enter project-scoped cooldown on HTTP 429 or 503 errors.
+            </p>
+          </div>
+          <div className="text-right font-mono tabular-nums text-[11px] text-slate-400">
+            <div>{keys.filter((k) => k.is_enabled).length} enabled / {keys.length} stored</div>
+            {geminiKeysData?.envKeyConfigured && (
+              <div className="text-emerald-400 mt-0.5">Env GEMINI_API_KEY ({geminiKeysData.envKeyHint})</div>
+            )}
+          </div>
+        </div>
+
+        {/* Add Key Form */}
+        <form onSubmit={handleAddGeminiKey} className="border border-slate-800/70 rounded-lg bg-[#060913] p-4 space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">Custom Key Name</label>
+              <input
+                required
+                value={newKeyName}
+                onChange={(e) => setNewKeyName(e.target.value)}
+                placeholder="e.g. Project Alpha Key"
+                className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Gemini API Key</label>
+              <input
+                type="password"
+                required
+                value={newKeySecret}
+                onChange={(e) => setNewKeySecret(e.target.value)}
+                placeholder="AIza..."
+                className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Google Cloud Project ID (Optional)</label>
+              <input
+                value={newKeyProject}
+                onChange={(e) => setNewKeyProject(e.target.value)}
+                placeholder="e.g. glide-prod-1 (for shared quota grouping)"
+                className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoTestKey}
+                onChange={(e) => setAutoTestKey(e.target.checked)}
+              />
+              <span>Verify connection and discover supported models immediately on save</span>
+            </label>
+            <button
+              type="submit"
+              disabled={addingKey}
+              className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2 whitespace-nowrap"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>{addingKey ? 'Encrypting & Testing...' : 'Add Gemini API Key'}</span>
+            </button>
+          </div>
+        </form>
+
+        {/* Transparency notice about GCP Project IDs */}
+        <p className="text-[11px] text-slate-400 leading-relaxed">
+          {geminiKeysData?.projectMetadataNote}
+        </p>
+
+        {/* Keys Table */}
+        <div className="overflow-x-auto border border-slate-800/70 rounded-lg">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-800/80 text-slate-400 bg-[#060913]/70">
+                <th className="py-2.5 px-3 font-medium">Name & Key</th>
+                <th className="py-2.5 px-3 font-medium">Google Cloud Project</th>
+                <th className="py-2.5 px-3 font-medium">Status</th>
+                <th className="py-2.5 px-3 font-medium">Supported Models</th>
+                <th className="py-2.5 px-3 font-medium text-right">Usage / 429s</th>
+                <th className="py-2.5 px-3 font-medium text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60">
+              {keys.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 px-4 text-center text-slate-500">
+                    No workspace Gemini API keys added yet.
+                    {geminiKeysData?.envKeyConfigured
+                      ? ` Requests currently fall back to server environment GEMINI_API_KEY (${geminiKeysData.envKeyHint}).`
+                      : ' Add at least one key above to enable AI Research, Copywriting, and Reply Classification.'}
+                  </td>
+                </tr>
+              ) : (
+                keys.map((k) => {
+                  const projNorm = k.google_cloud_project.trim().toLowerCase();
+                  const sharedCount = projNorm ? projectCounts[projNorm] || 0 : 0;
+                  const statusColor =
+                    k.status === 'active'
+                      ? 'text-emerald-400'
+                      : k.status === 'rate_limited'
+                      ? 'text-amber-400'
+                      : k.status === 'error'
+                      ? 'text-rose-400'
+                      : 'text-slate-400';
+
+                  return (
+                    <tr key={k.id} className="align-top">
+                      <td className="py-3 px-3">
+                        <div className="font-medium text-white">{k.name}</div>
+                        <div className="font-mono text-slate-400 mt-0.5">{k.key_hint}</div>
+                      </td>
+                      <td className="py-3 px-3">
+                        {editingProjectKeyId === k.id ? (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              value={editingProjectValue}
+                              onChange={(e) => setEditingProjectValue(e.target.value)}
+                              placeholder="gcp-project-id"
+                              className="w-36 bg-[#060913] border border-slate-700 rounded px-2 py-1 text-white font-mono text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleSaveProjectLabel(k.id)}
+                              className="text-emerald-400 hover:text-emerald-300 font-medium"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingProjectKeyId(null)}
+                              className="text-slate-500 hover:text-slate-300"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-slate-200">
+                                {k.google_cloud_project || 'Unassigned'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingProjectKeyId(k.id);
+                                  setEditingProjectValue(k.google_cloud_project);
+                                }}
+                                className="text-[11px] text-blue-400 hover:text-blue-300"
+                              >
+                                Edit
+                              </button>
+                            </div>
+                            {sharedCount > 1 ? (
+                              <div className="text-[11px] text-amber-400/90 mt-0.5">
+                                Shared cooldown pool ({sharedCount} keys)
+                              </div>
+                            ) : !k.google_cloud_project ? (
+                              <div className="text-[11px] text-slate-500 mt-0.5">
+                                Isolated until Project ID set
+                              </div>
+                            ) : null}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3">
+                        <div className={`font-medium capitalize ${statusColor}`}>
+                          {k.status.replace('_', ' ')}
+                        </div>
+                        {k.active_cooldowns.length > 0 && (
+                          <div className="text-[11px] text-amber-300 mt-0.5 font-mono">
+                            Cooldown: {k.active_cooldowns.map((c) => `${c.model} until ${new Date(c.cooldown_until).toLocaleTimeString()}`).join(', ')}
+                          </div>
+                        )}
+                        {k.last_error && (
+                          <div className="text-[11px] text-rose-400 mt-0.5 max-w-[220px] break-words">
+                            {k.last_error}
+                          </div>
+                        )}
+                        {k.last_tested_at && (
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            Tested {new Date(k.last_tested_at).toLocaleString()}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3">
+                        {k.supported_models.length === 0 ? (
+                          <span className="text-slate-500">Not tested yet</span>
+                        ) : (
+                          <div>
+                            <div className="font-mono text-slate-300">
+                              {k.supported_models.length} model(s)
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedModelsKeyId(expandedModelsKeyId === k.id ? null : k.id)
+                              }
+                              className="text-[11px] text-blue-400 hover:text-blue-300 mt-0.5"
+                            >
+                              {expandedModelsKeyId === k.id ? 'Hide list' : 'View models'}
+                            </button>
+                            {expandedModelsKeyId === k.id && (
+                              <div className="mt-1.5 max-h-28 overflow-y-auto font-mono text-[10px] text-slate-400 bg-[#060913] border border-slate-800 rounded p-2 space-y-0.5">
+                                {k.supported_models.map((m) => (
+                                  <div key={m}>{m}</div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums">
+                        <div className="text-slate-200">{k.request_count} req</div>
+                        <div className="text-[11px] text-slate-500">
+                          {k.success_count} ok · <span className={k.rate_limit_count > 0 ? 'text-amber-400' : ''}>{k.rate_limit_count} 429</span>
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-right">
+                        <div className="inline-flex items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => handleTestGeminiKey(k.id)}
+                            disabled={testingKeyId === k.id}
+                            className="text-blue-400 hover:text-blue-300 disabled:opacity-50 inline-flex items-center gap-1"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${testingKeyId === k.id ? 'animate-spin' : ''}`} />
+                            <span>{testingKeyId === k.id ? 'Testing' : 'Test'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleGeminiKey(k)}
+                            className={k.is_enabled ? 'text-emerald-400 hover:text-emerald-300' : 'text-slate-500 hover:text-slate-300'}
+                          >
+                            {k.is_enabled ? 'Enabled' : 'Disabled'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteGeminiKey(k)}
+                            aria-label={`Remove ${k.name}`}
+                            className="text-slate-500 hover:text-rose-400"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+              {geminiKeysData?.envKeyConfigured && (
+                <tr className="bg-[#060913]/40">
+                  <td className="py-3 px-3">
+                    <div className="font-medium text-slate-200">Server Environment Key</div>
+                    <div className="font-mono text-slate-400 mt-0.5">
+                      GEMINI_API_KEY ({geminiKeysData.envKeyHint})
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 font-mono text-slate-400">env-default</td>
+                  <td className="py-3 px-3 text-emerald-400 font-medium">Managed Secret</td>
+                  <td className="py-3 px-3 text-slate-400">Automatic pool fallback</td>
+                  <td className="py-3 px-3 text-right text-slate-500">Tracked in Analytics</td>
+                  <td className="py-3 px-3 text-right text-slate-500">Env Secret</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
         </div>
       </div>
 

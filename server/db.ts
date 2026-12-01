@@ -7,6 +7,7 @@ import { DEFAULT_AGENTS, DEFAULT_KNOWLEDGE_ENTRIES } from './seedDefaults.ts';
 import type {
   ActivityLog,
   AgentConfiguration,
+  AgentKeyPoolMode,
   AgentSlug,
   AIAgent,
   ApplicationSettings,
@@ -17,6 +18,10 @@ import type {
   EmailEvent,
   EmailSequenceStep,
   EmailVariation,
+  GeminiApiKey,
+  GeminiKeyStatus,
+  GeminiRateLimit,
+  GeminiUsageLog,
   KnowledgeEmbedding,
   KnowledgeEntry,
   Lead,
@@ -29,6 +34,7 @@ import type {
   PromptVersion,
   ScheduledEmail,
   SuppressionRecord,
+  UsageAgentSlug,
   User,
   VariantCode,
   VariantPerformance,
@@ -418,6 +424,57 @@ CREATE TABLE IF NOT EXISTS learning_insights (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS gemini_api_keys (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  key_enc TEXT NOT NULL,
+  key_fingerprint TEXT NOT NULL,
+  key_hint TEXT NOT NULL,
+  google_cloud_project TEXT NOT NULL DEFAULT '',
+  is_enabled INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'untested',
+  supported_models TEXT NOT NULL DEFAULT '[]',
+  last_error TEXT NOT NULL DEFAULT '',
+  last_tested_at TEXT,
+  request_count INTEGER NOT NULL DEFAULT 0,
+  success_count INTEGER NOT NULL DEFAULT 0,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  rate_limit_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (organization_id, key_fingerprint)
+);
+
+CREATE TABLE IF NOT EXISTS gemini_rate_limits (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  project_scope TEXT NOT NULL,
+  model TEXT NOT NULL,
+  cooldown_until TEXT,
+  consecutive_errors INTEGER NOT NULL DEFAULT 0,
+  last_status_code INTEGER,
+  last_error TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  UNIQUE (organization_id, project_scope, model)
+);
+
+CREATE TABLE IF NOT EXISTS gemini_usage_logs (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  key_id TEXT,
+  key_name TEXT NOT NULL,
+  google_cloud_project TEXT NOT NULL DEFAULT '',
+  agent_slug TEXT NOT NULL,
+  model TEXT NOT NULL,
+  operation TEXT NOT NULL DEFAULT 'generateContent',
+  status TEXT NOT NULL,
+  http_status INTEGER,
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
 `);
 
 function ensureColumn(tableName: string, columnName: string, alterSql: string): void {
@@ -434,6 +491,13 @@ ensureColumn('campaigns', 'ab_testing_mode', "ab_testing_mode TEXT NOT NULL DEFA
 ensureColumn('email_variations', 'variant_code', "variant_code TEXT NOT NULL DEFAULT 'A'");
 ensureColumn('scheduled_emails', 'variant_code', "variant_code TEXT NOT NULL DEFAULT 'A'");
 ensureColumn('scheduled_emails', 'framework_name', "framework_name TEXT NOT NULL DEFAULT ''");
+ensureColumn('agent_configurations', 'fallback_model', "fallback_model TEXT NOT NULL DEFAULT 'gemini-3.1-flash-lite'");
+ensureColumn('agent_configurations', 'key_pool_mode', "key_pool_mode TEXT NOT NULL DEFAULT 'all_eligible'");
+ensureColumn('agent_configurations', 'assigned_key_ids', "assigned_key_ids TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('agent_configurations', 'max_retries', 'max_retries INTEGER NOT NULL DEFAULT 2');
+ensureColumn('agent_configurations', 'retry_backoff_ms', 'retry_backoff_ms INTEGER NOT NULL DEFAULT 1200');
+ensureColumn('agent_configurations', 'last_model_check_status', "last_model_check_status TEXT NOT NULL DEFAULT 'unverified'");
+ensureColumn('agent_configurations', 'last_model_checked_at', 'last_model_checked_at TEXT');
 
 function syncUpgradedDefaultsForSqlite(): void {
   const orgs = sqlite.prepare('SELECT id FROM organizations').all() as Array<{ id: string }>;
@@ -472,10 +536,7 @@ function syncUpgradedDefaultsForSqlite(): void {
             'INSERT INTO knowledge_base (id, organization_id, title, category, content, status, chunk_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)'
           )
           .run(newId(), org.id, kb.title, kb.category, kb.content, 'pending', now, now);
-      } else if (
-        kb.title === 'Cold Email Copywriting Playbook (Value-First, AIDA, Pattern Interrupt)' &&
-        !exists.content.includes('Let me know what you think')
-      ) {
+      } else if (exists.content !== kb.content) {
         sqlite
           .prepare('UPDATE knowledge_base SET content = ?, status = ?, updated_at = ? WHERE id = ?')
           .run(kb.content, 'pending', now, exists.id);
@@ -781,6 +842,13 @@ export const db = {
           organization_id: organizationId,
           agent_id: agentId,
           model: tmpl.model,
+          fallback_model: 'gemini-3.1-flash-lite',
+          key_pool_mode: 'all_eligible',
+          assigned_key_ids: [],
+          max_retries: 2,
+          retry_backoff_ms: 1200,
+          last_model_check_status: 'unverified',
+          last_model_checked_at: null,
           system_instructions: tmpl.system_instructions,
           temperature: tmpl.temperature,
           thinking_level: tmpl.thinking_level,
@@ -807,7 +875,9 @@ export const db = {
           .run(agentId, organizationId, tmpl.slug, tmpl.name, tmpl.description, now);
         sqlite
           .prepare(
-            'INSERT OR IGNORE INTO agent_configurations (id, organization_id, agent_id, model, system_instructions, temperature, thinking_level, active_version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)'
+            `INSERT OR IGNORE INTO agent_configurations
+             (id, organization_id, agent_id, model, fallback_model, key_pool_mode, assigned_key_ids, max_retries, retry_backoff_ms, last_model_check_status, last_model_checked_at, system_instructions, temperature, thinking_level, active_version, updated_at)
+             VALUES (?, ?, ?, ?, 'gemini-3.1-flash-lite', 'all_eligible', '[]', 2, 1200, 'unverified', NULL, ?, ?, ?, 1, ?)`
           )
           .run(
             configId,
@@ -1664,8 +1734,8 @@ export const db = {
     const defaultSteps = sequences && sequences.length > 0
       ? sequences
       : [
-          { step_number: 1, delay_days: 0, subject_guidance: 'Short lowercase observation or missed-call question (2-4 words)', angle_guidance: 'Initial personalized value outreach using bottleneck audit + zero-friction offer.' },
-          { step_number: 2, delay_days: 3, subject_guidance: 'Re: previous subject', angle_guidance: 'Brief follow-up highlighting automated appointment booking & speed-to-lead.' },
+          { step_number: 1, delay_days: 0, subject_guidance: 'Company/question-about-company or short lowercase open loop (30-50 chars, zero fake Re:)', angle_guidance: 'Understand business -> genuine operational/website problem -> why it matters -> natural help + quick text example or live test call number (no video, no AI jargon).' },
+          { step_number: 2, delay_days: 3, subject_guidance: 'Re: previous subject', angle_guidance: 'Brief thread follow-up offering a live test call number or missed-call text-back example.' },
           { step_number: 3, delay_days: 5, subject_guidance: 'Re: previous subject', angle_guidance: 'Practical scenario: after-hours overflow capture during peak service season.' },
           { step_number: 4, delay_days: 7, subject_guidance: 'closing the loop', angle_guidance: 'Polite final check-in leaving the door open.' },
         ];
@@ -2152,6 +2222,23 @@ export const db = {
          ORDER BY scheduled_for_utc ASC LIMIT 25`
       )
       .all(nowUtc) as ScheduledEmail[];
+  },
+
+  async claimScheduledEmail(id: string): Promise<boolean> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('scheduled_emails')
+        .update({ status: 'processing', updated_at: now })
+        .eq('id', id)
+        .eq('status', 'pending')
+        .select('id');
+      return Array.isArray(data) && data.length > 0;
+    }
+    const info = sqlite
+      .prepare("UPDATE scheduled_emails SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'pending'")
+      .run(now, id);
+    return info.changes > 0;
   },
 
   async updateScheduledEmail(id: string, patch: Partial<ScheduledEmail>): Promise<void> {
@@ -2734,6 +2821,25 @@ export const db = {
   async listAgentsWithConfigs(
     organizationId: string
   ): Promise<Array<AIAgent & { config: AgentConfiguration; versions: PromptVersion[] }>> {
+    const mapCfg = (raw: Record<string, unknown>): AgentConfiguration => ({
+      id: String(raw.id),
+      organization_id: String(raw.organization_id),
+      agent_id: String(raw.agent_id),
+      model: String(raw.model || 'gemini-4-hydrogen'),
+      fallback_model: raw.fallback_model !== undefined && raw.fallback_model !== null ? String(raw.fallback_model) : 'gemini-3.1-flash-lite',
+      key_pool_mode: (raw.key_pool_mode === 'specific_keys' ? 'specific_keys' : 'all_eligible') as AgentKeyPoolMode,
+      assigned_key_ids: parseJson<string[]>(raw.assigned_key_ids, []),
+      max_retries: Number(raw.max_retries ?? 2),
+      retry_backoff_ms: Number(raw.retry_backoff_ms ?? 1200),
+      last_model_check_status: String(raw.last_model_check_status || 'unverified'),
+      last_model_checked_at: raw.last_model_checked_at ? String(raw.last_model_checked_at) : null,
+      system_instructions: String(raw.system_instructions || ''),
+      temperature: Number(raw.temperature ?? 0.4),
+      thinking_level: (raw.thinking_level as AgentConfiguration['thinking_level']) || 'LOW',
+      active_version: Number(raw.active_version ?? 1),
+      updated_at: String(raw.updated_at || nowIso()),
+    });
+
     if (supabaseClient && activeDriver === 'supabase') {
       const { data: agents } = await supabaseClient
         .from('ai_agents')
@@ -2749,12 +2855,15 @@ export const db = {
         .select('*')
         .eq('organization_id', organizationId)
         .order('version_number', { ascending: false });
-      return (agents || []).map((a) => ({
-        ...(a as AIAgent),
-        is_enabled: Boolean(a.is_enabled),
-        config: (configs || []).find((c) => c.agent_id === a.id) as AgentConfiguration,
-        versions: (versions || []).filter((v) => v.agent_id === a.id) as PromptVersion[],
-      }));
+      return (agents || []).map((a) => {
+        const rawCfg = (configs || []).find((c) => c.agent_id === a.id) as Record<string, unknown>;
+        return {
+          ...(a as AIAgent),
+          is_enabled: Boolean(a.is_enabled),
+          config: mapCfg(rawCfg || {}),
+          versions: (versions || []).filter((v) => v.agent_id === a.id) as PromptVersion[],
+        };
+      });
     }
 
     const agents = sqlite
@@ -2762,22 +2871,25 @@ export const db = {
       .all(organizationId) as Array<Record<string, unknown>>;
     const configs = sqlite
       .prepare('SELECT * FROM agent_configurations WHERE organization_id = ?')
-      .all(organizationId) as AgentConfiguration[];
+      .all(organizationId) as Array<Record<string, unknown>>;
     const versions = sqlite
       .prepare('SELECT * FROM prompt_versions WHERE organization_id = ? ORDER BY version_number DESC')
       .all(organizationId) as PromptVersion[];
 
-    return agents.map((a) => ({
-      id: String(a.id),
-      organization_id: String(a.organization_id),
-      slug: a.slug as AgentSlug,
-      name: String(a.name),
-      description: String(a.description),
-      is_enabled: Boolean(a.is_enabled),
-      created_at: String(a.created_at),
-      config: configs.find((c) => c.agent_id === String(a.id))!,
-      versions: versions.filter((v) => v.agent_id === String(a.id)),
-    }));
+    return agents.map((a) => {
+      const rawCfg = configs.find((c) => String(c.agent_id) === String(a.id)) || {};
+      return {
+        id: String(a.id),
+        organization_id: String(a.organization_id),
+        slug: a.slug as AgentSlug,
+        name: String(a.name),
+        description: String(a.description),
+        is_enabled: Boolean(a.is_enabled),
+        created_at: String(a.created_at),
+        config: mapCfg(rawCfg),
+        versions: versions.filter((v) => v.agent_id === String(a.id)),
+      };
+    });
   },
 
   async getAgentConfigBySlug(
@@ -2796,6 +2908,13 @@ export const db = {
     input: {
       is_enabled?: boolean;
       model?: string;
+      fallback_model?: string;
+      key_pool_mode?: AgentKeyPoolMode;
+      assigned_key_ids?: string[];
+      max_retries?: number;
+      retry_backoff_ms?: number;
+      last_model_check_status?: string;
+      last_model_checked_at?: string | null;
       system_instructions?: string;
       temperature?: number;
       thinking_level?: 'LOW' | 'MEDIUM' | 'HIGH';
@@ -2810,6 +2929,18 @@ export const db = {
 
     const nextVersion = target.config.active_version + 1;
     const nextModel = input.model ?? target.config.model;
+    const nextFallbackModel = input.fallback_model !== undefined ? input.fallback_model : target.config.fallback_model;
+    const nextPoolMode = input.key_pool_mode ?? target.config.key_pool_mode;
+    const nextAssignedKeyIds = input.assigned_key_ids ?? target.config.assigned_key_ids;
+    const nextMaxRetries =
+      input.max_retries !== undefined ? Math.min(5, Math.max(0, Number(input.max_retries))) : target.config.max_retries;
+    const nextRetryBackoff =
+      input.retry_backoff_ms !== undefined
+        ? Math.min(10000, Math.max(250, Number(input.retry_backoff_ms)))
+        : target.config.retry_backoff_ms;
+    const nextModelCheckStatus = input.last_model_check_status ?? target.config.last_model_check_status;
+    const nextModelCheckedAt =
+      input.last_model_checked_at !== undefined ? input.last_model_checked_at : target.config.last_model_checked_at;
     const nextInstructions = input.system_instructions ?? target.config.system_instructions;
     const nextTemp = input.temperature ?? target.config.temperature;
     const nextThinking = input.thinking_level ?? target.config.thinking_level;
@@ -2826,6 +2957,13 @@ export const db = {
         .from('agent_configurations')
         .update({
           model: nextModel,
+          fallback_model: nextFallbackModel,
+          key_pool_mode: nextPoolMode,
+          assigned_key_ids: nextAssignedKeyIds,
+          max_retries: nextMaxRetries,
+          retry_backoff_ms: nextRetryBackoff,
+          last_model_check_status: nextModelCheckStatus,
+          last_model_checked_at: nextModelCheckedAt,
           system_instructions: nextInstructions,
           temperature: nextTemp,
           thinking_level: nextThinking,
@@ -2853,10 +2991,19 @@ export const db = {
     sqlite.prepare('UPDATE ai_agents SET is_enabled = ? WHERE id = ?').run(nextEnabled ? 1 : 0, agentId);
     sqlite
       .prepare(
-        'UPDATE agent_configurations SET model=?, system_instructions=?, temperature=?, thinking_level=?, active_version=?, updated_at=? WHERE agent_id=?'
+        `UPDATE agent_configurations
+         SET model=?, fallback_model=?, key_pool_mode=?, assigned_key_ids=?, max_retries=?, retry_backoff_ms=?, last_model_check_status=?, last_model_checked_at=?, system_instructions=?, temperature=?, thinking_level=?, active_version=?, updated_at=?
+         WHERE agent_id=?`
       )
       .run(
         nextModel,
+        nextFallbackModel,
+        nextPoolMode,
+        JSON.stringify(nextAssignedKeyIds),
+        nextMaxRetries,
+        nextRetryBackoff,
+        nextModelCheckStatus,
+        nextModelCheckedAt,
         nextInstructions,
         nextTemp,
         nextThinking,
@@ -2946,6 +3093,23 @@ export const db = {
       ...(r as unknown as BackgroundJob),
       payload: parseJson<Record<string, unknown>>(r.payload, {}),
     }));
+  },
+
+  async claimBackgroundJob(id: string): Promise<boolean> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('background_jobs')
+        .update({ status: 'running', locked_at: now, updated_at: now })
+        .eq('id', id)
+        .eq('status', 'pending')
+        .select('id');
+      return Array.isArray(data) && data.length > 0;
+    }
+    const info = sqlite
+      .prepare("UPDATE background_jobs SET status = 'running', locked_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'")
+      .run(now, now, id);
+    return info.changes > 0;
   },
 
   async updateJob(id: string, patch: Partial<BackgroundJob>): Promise<void> {
@@ -3283,5 +3447,390 @@ export const db = {
         positive_rate: positiveRate,
       };
     });
+  },
+
+  // ===== Multi-Gemini API Key Management, Rate Limits & Usage Telemetry =====
+  async listGeminiKeys(organizationId: string): Promise<GeminiApiKey[]> {
+    const mapRow = (r: Record<string, unknown>): GeminiApiKey => ({
+      id: String(r.id),
+      organization_id: String(r.organization_id),
+      name: String(r.name),
+      key_enc: String(r.key_enc),
+      key_fingerprint: String(r.key_fingerprint),
+      key_hint: String(r.key_hint),
+      google_cloud_project: String(r.google_cloud_project || ''),
+      is_enabled: Boolean(r.is_enabled),
+      status: (r.status as GeminiKeyStatus) || 'untested',
+      supported_models: parseJson<string[]>(r.supported_models, []),
+      last_error: String(r.last_error || ''),
+      last_tested_at: r.last_tested_at ? String(r.last_tested_at) : null,
+      request_count: Number(r.request_count || 0),
+      success_count: Number(r.success_count || 0),
+      error_count: Number(r.error_count || 0),
+      rate_limit_count: Number(r.rate_limit_count || 0),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    });
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('gemini_api_keys')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .order('created_at', { ascending: true });
+      return (data || []).map((r) => mapRow(r as Record<string, unknown>));
+    }
+
+    const rows = sqlite
+      .prepare('SELECT * FROM gemini_api_keys WHERE organization_id = ? ORDER BY created_at ASC')
+      .all(organizationId) as Array<Record<string, unknown>>;
+    return rows.map(mapRow);
+  },
+
+  async getGeminiKey(organizationId: string, id: string): Promise<GeminiApiKey | null> {
+    const all = await this.listGeminiKeys(organizationId);
+    return all.find((k) => k.id === id) || null;
+  },
+
+  async createGeminiKey(
+    organizationId: string,
+    input: {
+      name: string;
+      key_enc: string;
+      key_fingerprint: string;
+      key_hint: string;
+      google_cloud_project?: string;
+      is_enabled?: boolean;
+    }
+  ): Promise<GeminiApiKey> {
+    const now = nowIso();
+    const existing = await this.listGeminiKeys(organizationId);
+    if (existing.some((k) => k.key_fingerprint === input.key_fingerprint)) {
+      throw new Error('This Gemini API key is already registered in this workspace.');
+    }
+
+    const rec: GeminiApiKey = {
+      id: newId(),
+      organization_id: organizationId,
+      name: input.name.trim(),
+      key_enc: input.key_enc,
+      key_fingerprint: input.key_fingerprint,
+      key_hint: input.key_hint,
+      google_cloud_project: (input.google_cloud_project || '').trim(),
+      is_enabled: input.is_enabled !== false,
+      status: input.is_enabled === false ? 'disabled' : 'untested',
+      supported_models: [],
+      last_error: '',
+      last_tested_at: null,
+      request_count: 0,
+      success_count: 0,
+      error_count: 0,
+      rate_limit_count: 0,
+      created_at: now,
+      updated_at: now,
+    };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient.from('gemini_api_keys').insert(rec);
+      if (error) throw new Error(error.message);
+      return rec;
+    }
+
+    sqlite
+      .prepare(
+        `INSERT INTO gemini_api_keys
+         (id, organization_id, name, key_enc, key_fingerprint, key_hint, google_cloud_project, is_enabled, status, supported_models, last_error, last_tested_at, request_count, success_count, error_count, rate_limit_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`
+      )
+      .run(
+        rec.id,
+        rec.organization_id,
+        rec.name,
+        rec.key_enc,
+        rec.key_fingerprint,
+        rec.key_hint,
+        rec.google_cloud_project,
+        rec.is_enabled ? 1 : 0,
+        rec.status,
+        JSON.stringify(rec.supported_models),
+        rec.last_error,
+        rec.last_tested_at,
+        rec.created_at,
+        rec.updated_at
+      );
+    return rec;
+  },
+
+  async updateGeminiKey(
+    organizationId: string,
+    id: string,
+    patch: Partial<
+      Pick<
+        GeminiApiKey,
+        | 'name'
+        | 'key_enc'
+        | 'key_fingerprint'
+        | 'key_hint'
+        | 'google_cloud_project'
+        | 'is_enabled'
+        | 'status'
+        | 'supported_models'
+        | 'last_error'
+        | 'last_tested_at'
+      >
+    >
+  ): Promise<GeminiApiKey | null> {
+    const existing = await this.getGeminiKey(organizationId, id);
+    if (!existing) return null;
+    const now = nowIso();
+    const next: GeminiApiKey = {
+      ...existing,
+      ...patch,
+      updated_at: now,
+    };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient
+        .from('gemini_api_keys')
+        .update({
+          name: next.name,
+          key_enc: next.key_enc,
+          key_fingerprint: next.key_fingerprint,
+          key_hint: next.key_hint,
+          google_cloud_project: next.google_cloud_project,
+          is_enabled: next.is_enabled,
+          status: next.status,
+          supported_models: next.supported_models,
+          last_error: next.last_error,
+          last_tested_at: next.last_tested_at,
+          updated_at: now,
+        })
+        .eq('organization_id', organizationId)
+        .eq('id', id);
+      if (error) throw new Error(error.message);
+      return next;
+    }
+
+    sqlite
+      .prepare(
+        `UPDATE gemini_api_keys
+         SET name=?, key_enc=?, key_fingerprint=?, key_hint=?, google_cloud_project=?, is_enabled=?, status=?, supported_models=?, last_error=?, last_tested_at=?, updated_at=?
+         WHERE organization_id=? AND id=?`
+      )
+      .run(
+        next.name,
+        next.key_enc,
+        next.key_fingerprint,
+        next.key_hint,
+        next.google_cloud_project,
+        next.is_enabled ? 1 : 0,
+        next.status,
+        JSON.stringify(next.supported_models),
+        next.last_error,
+        next.last_tested_at,
+        now,
+        organizationId,
+        id
+      );
+    return next;
+  },
+
+  async deleteGeminiKey(organizationId: string, id: string): Promise<boolean> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient
+        .from('gemini_api_keys')
+        .delete()
+        .eq('organization_id', organizationId)
+        .eq('id', id);
+      return !error;
+    }
+    const info = sqlite
+      .prepare('DELETE FROM gemini_api_keys WHERE organization_id = ? AND id = ?')
+      .run(organizationId, id);
+    return info.changes > 0;
+  },
+
+  async incrementGeminiKeyStats(
+    organizationId: string,
+    id: string,
+    outcome: 'success' | 'rate_limited' | 'unavailable' | 'error',
+    errorMsg = ''
+  ): Promise<void> {
+    const existing = await this.getGeminiKey(organizationId, id);
+    if (!existing) return;
+    const now = nowIso();
+    const reqCount = existing.request_count + 1;
+    const succCount = existing.success_count + (outcome === 'success' ? 1 : 0);
+    const errCount = existing.error_count + (outcome !== 'success' ? 1 : 0);
+    const rlCount = existing.rate_limit_count + (outcome === 'rate_limited' ? 1 : 0);
+    const nextStatus: GeminiKeyStatus = !existing.is_enabled
+      ? 'disabled'
+      : outcome === 'success'
+      ? 'active'
+      : outcome === 'rate_limited'
+      ? 'rate_limited'
+      : outcome === 'unavailable'
+      ? existing.status === 'untested'
+        ? 'active'
+        : existing.status
+      : 'error';
+    const nextErr = outcome === 'success' ? '' : errorMsg.slice(0, 500);
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient
+        .from('gemini_api_keys')
+        .update({
+          request_count: reqCount,
+          success_count: succCount,
+          error_count: errCount,
+          rate_limit_count: rlCount,
+          status: nextStatus,
+          last_error: nextErr,
+          updated_at: now,
+        })
+        .eq('organization_id', organizationId)
+        .eq('id', id);
+      return;
+    }
+
+    sqlite
+      .prepare(
+        `UPDATE gemini_api_keys
+         SET request_count=?, success_count=?, error_count=?, rate_limit_count=?, status=?, last_error=?, updated_at=?
+         WHERE organization_id=? AND id=?`
+      )
+      .run(reqCount, succCount, errCount, rlCount, nextStatus, nextErr, now, organizationId, id);
+  },
+
+  async listRateLimits(organizationId: string): Promise<GeminiRateLimit[]> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('gemini_rate_limits')
+        .select('*')
+        .eq('organization_id', organizationId);
+      return (data || []) as GeminiRateLimit[];
+    }
+    return sqlite
+      .prepare('SELECT * FROM gemini_rate_limits WHERE organization_id = ?')
+      .all(organizationId) as GeminiRateLimit[];
+  },
+
+  async upsertRateLimit(input: {
+    organization_id: string;
+    project_scope: string;
+    model: string;
+    cooldown_until: string | null;
+    consecutive_errors: number;
+    last_status_code: number | null;
+    last_error: string;
+  }): Promise<void> {
+    const id = `${input.organization_id}:${input.project_scope}:${input.model}`;
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('gemini_rate_limits').upsert({
+        id,
+        organization_id: input.organization_id,
+        project_scope: input.project_scope,
+        model: input.model,
+        cooldown_until: input.cooldown_until,
+        consecutive_errors: input.consecutive_errors,
+        last_status_code: input.last_status_code,
+        last_error: input.last_error.slice(0, 500),
+        updated_at: now,
+      });
+      return;
+    }
+    sqlite
+      .prepare(
+        `INSERT INTO gemini_rate_limits (id, organization_id, project_scope, model, cooldown_until, consecutive_errors, last_status_code, last_error, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           cooldown_until = excluded.cooldown_until,
+           consecutive_errors = excluded.consecutive_errors,
+           last_status_code = excluded.last_status_code,
+           last_error = excluded.last_error,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        id,
+        input.organization_id,
+        input.project_scope,
+        input.model,
+        input.cooldown_until,
+        input.consecutive_errors,
+        input.last_status_code,
+        input.last_error.slice(0, 500),
+        now
+      );
+  },
+
+  async clearRateLimit(organizationId: string, projectScope: string, model: string): Promise<void> {
+    const id = `${organizationId}:${projectScope}:${model}`;
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('gemini_rate_limits').delete().eq('id', id);
+      return;
+    }
+    sqlite.prepare('DELETE FROM gemini_rate_limits WHERE id = ?').run(id);
+  },
+
+  async logGeminiUsage(input: Omit<GeminiUsageLog, 'id' | 'created_at'>): Promise<GeminiUsageLog> {
+    const rec: GeminiUsageLog = {
+      id: newId(),
+      ...input,
+      error_message: (input.error_message || '').slice(0, 500),
+      created_at: nowIso(),
+    };
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('gemini_usage_logs').insert(rec);
+      return rec;
+    }
+    sqlite
+      .prepare(
+        `INSERT INTO gemini_usage_logs
+         (id, organization_id, key_id, key_name, google_cloud_project, agent_slug, model, operation, status, http_status, latency_ms, error_message, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.id,
+        rec.organization_id,
+        rec.key_id,
+        rec.key_name,
+        rec.google_cloud_project,
+        rec.agent_slug,
+        rec.model,
+        rec.operation,
+        rec.status,
+        rec.http_status,
+        rec.latency_ms,
+        rec.error_message,
+        rec.created_at
+      );
+    return rec;
+  },
+
+  async listGeminiUsageLogs(
+    organizationId: string,
+    sinceIso?: string,
+    limit = 2000
+  ): Promise<GeminiUsageLog[]> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      let query = supabaseClient
+        .from('gemini_usage_logs')
+        .select('*')
+        .eq('organization_id', organizationId);
+      if (sinceIso) query = query.gte('created_at', sinceIso);
+      const { data } = await query.order('created_at', { ascending: false }).limit(limit);
+      return (data || []) as GeminiUsageLog[];
+    }
+    if (sinceIso) {
+      return sqlite
+        .prepare(
+          'SELECT * FROM gemini_usage_logs WHERE organization_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT ?'
+        )
+        .all(organizationId, sinceIso, limit) as GeminiUsageLog[];
+    }
+    return sqlite
+      .prepare('SELECT * FROM gemini_usage_logs WHERE organization_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(organizationId, limit) as GeminiUsageLog[];
   },
 };

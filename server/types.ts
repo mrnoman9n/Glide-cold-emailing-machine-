@@ -32,6 +32,11 @@ export type AgentSlug =
   | 'reply_classifier'
   | 'optimizer';
 
+export type UsageAgentSlug = AgentSlug | 'knowledge_embedding' | 'system_test';
+
+export type GeminiKeyStatus = 'untested' | 'active' | 'rate_limited' | 'error' | 'disabled';
+export type AgentKeyPoolMode = 'all_eligible' | 'specific_keys';
+
 export type ReplyClassification =
   | 'Interested'
   | 'Positive'
@@ -329,6 +334,13 @@ export interface AgentConfiguration {
   organization_id: string;
   agent_id: string;
   model: string;
+  fallback_model: string;
+  key_pool_mode: AgentKeyPoolMode;
+  assigned_key_ids: string[];
+  max_retries: number;
+  retry_backoff_ms: number;
+  last_model_check_status: string;
+  last_model_checked_at: string | null;
   system_instructions: string;
   temperature: number;
   thinking_level: 'LOW' | 'MEDIUM' | 'HIGH';
@@ -346,6 +358,66 @@ export interface PromptVersion {
   temperature: number;
   change_note: string;
   created_by: string;
+  created_at: string;
+}
+
+export interface GeminiApiKey {
+  id: string;
+  organization_id: string;
+  name: string;
+  key_enc: string;
+  key_fingerprint: string;
+  key_hint: string;
+  google_cloud_project: string;
+  is_enabled: boolean;
+  status: GeminiKeyStatus;
+  supported_models: string[];
+  last_error: string;
+  last_tested_at: string | null;
+  request_count: number;
+  success_count: number;
+  error_count: number;
+  rate_limit_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type SafeGeminiApiKey = Omit<GeminiApiKey, 'key_enc' | 'key_fingerprint'> & {
+  has_key: boolean;
+  project_scope: string;
+  active_cooldowns: Array<{
+    model: string;
+    cooldown_until: string;
+    last_status_code: number | null;
+    last_error: string;
+  }>;
+};
+
+export interface GeminiRateLimit {
+  id: string;
+  organization_id: string;
+  project_scope: string;
+  model: string;
+  cooldown_until: string | null;
+  consecutive_errors: number;
+  last_status_code: number | null;
+  last_error: string;
+  updated_at: string;
+}
+
+export interface GeminiUsageLog {
+  id: string;
+  organization_id: string;
+  key_id: string | null;
+  key_name: string;
+  google_cloud_project: string;
+  agent_slug: UsageAgentSlug;
+  model: string;
+  operation: string;
+  status: 'success' | 'rate_limited' | 'unavailable' | 'error';
+  http_status: number | null;
+  latency_ms: number;
+  error_message: string;
   created_at: string;
 }
 

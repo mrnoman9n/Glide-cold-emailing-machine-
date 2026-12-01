@@ -14,19 +14,48 @@ function getAppBaseUrl(): string {
   return 'http://localhost:3000';
 }
 
+export function isGmailHost(host: string): boolean {
+  const h = (host || '').trim().toLowerCase();
+  return h.includes('gmail.com') || h.includes('googlemail.com');
+}
+
+export function normalizeMailboxPassword(host: string, pass: string): string {
+  const trimmed = (pass || '').trim();
+  // Google displays 16-character App Passwords in 4-character space-separated groups.
+  if (isGmailHost(host)) {
+    return trimmed.replace(/\s+/g, '');
+  }
+  return trimmed;
+}
+
+function formatMailboxAuthError(host: string, err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (
+    isGmailHost(host) &&
+    /535|Username and Password not accepted|Application-specific password|InvalidSecondFactor|AUTHENTICATIONFAILED|Invalid credentials/i.test(
+      raw
+    )
+  ) {
+    return `${raw} — Tip: Gmail requires 2-Step Verification plus a 16-character Google App Password (myaccount.google.com/apppasswords), not your regular Gmail login password.`;
+  }
+  return raw;
+}
+
 export async function testSmtpConnection(input: {
   host: string;
   port: number;
   user: string;
   pass: string;
 }): Promise<{ ok: boolean; message: string }> {
+  const normalizedPass = normalizeMailboxPassword(input.host, input.pass);
   const transporter = nodemailer.createTransport({
     host: input.host,
     port: input.port,
     secure: input.port === 465,
+    requireTLS: input.port === 587,
     auth: {
       user: input.user,
-      pass: input.pass,
+      pass: normalizedPass,
     },
     connectionTimeout: 12000,
     greetingTimeout: 12000,
@@ -38,7 +67,7 @@ export async function testSmtpConnection(input: {
   } catch (err) {
     return {
       ok: false,
-      message: err instanceof Error ? err.message : String(err),
+      message: formatMailboxAuthError(input.host, err),
     };
   }
 }
@@ -49,13 +78,14 @@ export async function testImapConnection(input: {
   user: string;
   pass: string;
 }): Promise<{ ok: boolean; message: string }> {
+  const normalizedPass = normalizeMailboxPassword(input.host, input.pass);
   const client = new ImapFlow({
     host: input.host,
     port: input.port,
     secure: input.port === 993,
     auth: {
       user: input.user,
-      pass: input.pass,
+      pass: normalizedPass,
     },
     logger: false,
   });
@@ -73,7 +103,7 @@ export async function testImapConnection(input: {
     }
     return {
       ok: false,
-      message: err instanceof Error ? err.message : String(err),
+      message: formatMailboxAuthError(input.host, err),
     };
   }
 }
@@ -96,7 +126,7 @@ export async function sendMailViaSmtp(input: {
   trackOpens?: boolean;
   inReplyTo?: string;
 }): Promise<{ messageId: string }> {
-  const pass = decryptSecret(input.mailbox.smtp_pass_enc);
+  const pass = normalizeMailboxPassword(input.mailbox.smtp_host, decryptSecret(input.mailbox.smtp_pass_enc));
   if (!pass) {
     throw new Error(`Mailbox ${input.mailbox.email} SMTP password could not be decrypted.`);
   }
@@ -105,6 +135,7 @@ export async function sendMailViaSmtp(input: {
     host: input.mailbox.smtp_host,
     port: input.mailbox.smtp_port,
     secure: input.mailbox.smtp_port === 465,
+    requireTLS: input.mailbox.smtp_port === 587,
     auth: {
       user: input.mailbox.smtp_user,
       pass,
@@ -154,7 +185,7 @@ export async function sendMailViaSmtp(input: {
 }
 
 export async function pollMailboxImap(organizationId: string, mailbox: Mailbox): Promise<{ ingested: number }> {
-  const pass = decryptSecret(mailbox.imap_pass_enc);
+  const pass = normalizeMailboxPassword(mailbox.imap_host, decryptSecret(mailbox.imap_pass_enc));
   if (!pass) {
     throw new Error(`Mailbox ${mailbox.email} IMAP password could not be decrypted.`);
   }

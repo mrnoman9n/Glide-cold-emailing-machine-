@@ -211,6 +211,13 @@ export interface AgentWithConfig {
     id: string;
     agent_id: string;
     model: string;
+    fallback_model: string;
+    key_pool_mode: 'all_eligible' | 'specific_keys';
+    assigned_key_ids: string[];
+    max_retries: number;
+    retry_backoff_ms: number;
+    last_model_check_status: string;
+    last_model_checked_at: string | null;
     system_instructions: string;
     temperature: number;
     thinking_level: 'LOW' | 'MEDIUM' | 'HIGH';
@@ -341,4 +348,114 @@ export interface VariantPerformance {
   bounces: number;
   reply_rate: number;
   positive_rate: number;
+}
+
+export interface SafeGeminiApiKey {
+  id: string;
+  organization_id: string;
+  name: string;
+  key_hint: string;
+  google_cloud_project: string;
+  is_enabled: boolean;
+  status: 'untested' | 'active' | 'rate_limited' | 'error' | 'disabled';
+  supported_models: string[];
+  last_error: string;
+  last_tested_at: string | null;
+  request_count: number;
+  success_count: number;
+  error_count: number;
+  rate_limit_count: number;
+  has_key: boolean;
+  project_scope: string;
+  active_cooldowns: Array<{
+    model: string;
+    cooldown_until: string;
+    last_status_code: number | null;
+    last_error: string;
+  }>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GeminiUsageResponse {
+  summary: {
+    requestsToday: number;
+    successToday: number;
+    failedToday: number;
+    rateLimits429Today: number;
+    unavailable503Today: number;
+    avgLatencyMsToday: number;
+    total7d: number;
+    activeCooldownCount: number;
+  };
+  byAgent: Array<{
+    agent_slug: string;
+    requests_today: number;
+    total_7d: number;
+    success_today: number;
+    failed_today: number;
+    rate_limits_today: number;
+  }>;
+  byModel: Array<{
+    model: string;
+    requests_today: number;
+    total_7d: number;
+    success_today: number;
+    failed_today: number;
+    rate_limits_today: number;
+  }>;
+  byProject: Array<{
+    project: string;
+    requests_today: number;
+    total_7d: number;
+    success_today: number;
+    failed_today: number;
+    rate_limits_today: number;
+  }>;
+  byKey: Array<{
+    id: string;
+    name: string;
+    key_hint: string;
+    google_cloud_project: string;
+    status: string;
+    is_enabled: boolean;
+    requests_today: number;
+    total_requests: number;
+    success_count: number;
+    error_count: number;
+    rate_limit_count: number;
+    active_cooldowns: Array<{
+      model: string;
+      cooldown_until: string;
+      last_status_code: number | null;
+      last_error: string;
+    }>;
+  }>;
+  activeCooldowns: Array<{
+    project_scope: string;
+    model: string;
+    cooldown_until: string;
+    consecutive_errors: number;
+    last_status_code: number | null;
+    last_error: string;
+  }>;
+  recentLogs: Array<{
+    id: string;
+    key_name: string;
+    google_cloud_project: string;
+    agent_slug: string;
+    model: string;
+    operation: string;
+    status: string;
+    http_status: number | null;
+    latency_ms: number;
+    error_message: string;
+    created_at: string;
+  }>;
+  quotaInfo: {
+    telemetrySource: string;
+    googleQuotaExposed: boolean;
+    remainingQuotaAvailable: boolean;
+    explanation: string;
+  };
 }
