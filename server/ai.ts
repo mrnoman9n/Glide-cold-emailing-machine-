@@ -4,6 +4,8 @@ import { db, getSupabaseClient } from './db.ts';
 import type {
   AgentKeyPoolMode,
   AgentSlug,
+  AiOperationType,
+  AiUsageMode,
   Campaign,
   EmailSequenceStep,
   GeminiApiKey,
@@ -11,10 +13,12 @@ import type {
   Lead,
   LeadResearch,
   LearningInsight,
+  PlatformAiConfig,
   ReplyClassification,
   SafeGeminiApiKey,
   UsageAgentSlug,
   VariantCode,
+  WorkspaceAiSettings,
 } from './types.ts';
 import { broadcastToOrg } from './ws.ts';
 
@@ -29,6 +33,60 @@ export const ALLOWED_MODELS = new Set([
 export const ENV_GEMINI_KEY_ID = 'env_gemini_api_key';
 
 let rotationCursor = 0;
+
+// In-memory sliding window AI rate limiters (per-user & per-workspace)
+const aiRateBuckets = new Map<string, number[]>();
+
+function enforceAiRateLimit(organizationId: string, userId?: string | null): void {
+  const now = Date.now();
+  const windowMs = 60_000;
+  const checkKey = (key: string, maxPerMin: number, label: string) => {
+    const arr = (aiRateBuckets.get(key) || []).filter((ts) => ts > now - windowMs);
+    if (arr.length >= maxPerMin) {
+      const err = new Error(`${label} AI rate limit (${maxPerMin}/min) reached. Please wait briefly before retrying.`);
+      (err as Error & { statusCode?: number }).statusCode = 429;
+      throw err;
+    }
+    arr.push(now);
+    aiRateBuckets.set(key, arr);
+  };
+
+  checkKey(`org:${organizationId}`, 60, 'Workspace');
+  if (userId) {
+    checkKey(`user:${userId}`, 30, 'User');
+  }
+}
+
+function estimateGeminiCostCents(model: string, inputTokens: number, outputTokens: number): number {
+  const ratesPer1MTokens: Record<string, { inCents: number; outCents: number }> = {
+    'gemini-4-hydrogen': { inCents: 10, outCents: 40 },
+    'gemini-3.1-flash-lite': { inCents: 7.5, outCents: 30 },
+    'gemini-4-neon': { inCents: 30, outCents: 120 },
+    'gemini-4-carbon': { inCents: 125, outCents: 500 },
+    'gemini-4-argon': { inCents: 250, outCents: 1000 },
+    'gemini-embedding-2': { inCents: 2.5, outCents: 0 },
+  };
+  const rate = ratesPer1MTokens[model] || ratesPer1MTokens['gemini-4-hydrogen'];
+  const cents = (inputTokens * rate.inCents + outputTokens * rate.outCents) / 1_000_000;
+  return Number(cents.toFixed(6));
+}
+
+function extractUsageMetadata(response: unknown, fallbackInputChars = 0, fallbackOutputChars = 0) {
+  const meta =
+    typeof response === 'object' && response !== null && 'usageMetadata' in response
+      ? (response as { usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number } })
+          .usageMetadata
+      : undefined;
+
+  const inputTokens = Number(meta?.promptTokenCount ?? Math.ceil(fallbackInputChars / 4));
+  const outputTokens = Number(meta?.candidatesTokenCount ?? Math.ceil(fallbackOutputChars / 4));
+  const totalTokens = Number(meta?.totalTokenCount ?? inputTokens + outputTokens);
+  return {
+    inputTokens: Math.max(0, inputTokens),
+    outputTokens: Math.max(0, outputTokens),
+    totalTokens: Math.max(0, totalTokens),
+  };
+}
 
 function sanitizeModelName(model: string | undefined): string {
   if (model && ALLOWED_MODELS.has(model)) return model;
@@ -97,9 +155,12 @@ export function toSafeGeminiKey(
 }
 
 export async function hasAvailableGeminiKey(organizationId: string): Promise<boolean> {
-  if (process.env.GEMINI_API_KEY?.trim()) return true;
-  const keys = await db.listGeminiKeys(organizationId);
-  return keys.some((k) => k.is_enabled);
+  const ws = await db.getWorkspaceAiSettings(organizationId);
+  if (ws.ai_mode === 'byok') {
+    const keys = await db.listGeminiKeys(organizationId);
+    return keys.some((k) => k.is_enabled);
+  }
+  return Boolean(process.env.GEMINI_API_KEY?.trim());
 }
 
 interface KeyCandidate {
@@ -176,6 +237,7 @@ async function resolveCandidates(
   organizationId: string,
   options: {
     model: string;
+    aiMode: AiUsageMode;
     keyPoolMode?: AgentKeyPoolMode;
     assignedKeyIds?: string[];
   }
@@ -185,7 +247,7 @@ async function resolveCandidates(
   rateLimits: GeminiRateLimit[];
 }> {
   const [dbKeys, rateLimits] = await Promise.all([
-    db.listGeminiKeys(organizationId),
+    options.aiMode === 'byok' ? db.listGeminiKeys(organizationId) : Promise.resolve([]),
     db.listRateLimits(organizationId),
   ]);
 
@@ -195,40 +257,38 @@ async function resolveCandidates(
 
   const allCandidates: KeyCandidate[] = [];
 
-  for (const k of dbKeys) {
-    if (!k.is_enabled) continue;
-    if (poolMode === 'specific_keys' && assignedSet.size > 0 && !assignedSet.has(k.id)) continue;
-    const rawKey = decryptSecret(k.key_enc);
-    if (!rawKey) continue;
-    allCandidates.push({
-      id: k.id,
-      name: k.name,
-      apiKey: rawKey,
-      googleCloudProject: k.google_cloud_project,
-      projectScope: resolveProjectScope({ id: k.id, google_cloud_project: k.google_cloud_project }),
-      supportedModels: k.supported_models || [],
-      requestCount: k.request_count || 0,
-      isEnv: false,
-    });
-  }
-
-  const shouldIncludeEnv =
-    Boolean(envKey) &&
-    (poolMode === 'all_eligible' ||
-      assignedSet.size === 0 ||
-      assignedSet.has(ENV_GEMINI_KEY_ID));
-
-  if (shouldIncludeEnv && envKey) {
-    allCandidates.push({
-      id: ENV_GEMINI_KEY_ID,
-      name: 'Server Environment (GEMINI_API_KEY)',
-      apiKey: envKey,
-      googleCloudProject: 'env-default',
-      projectScope: 'env:default',
-      supportedModels: [],
-      requestCount: 0,
-      isEnv: true,
-    });
+  if (options.aiMode === 'byok') {
+    // STRICT BYOK ISOLATION: Never fall back to platform GEMINI_API_KEY
+    for (const k of dbKeys) {
+      if (!k.is_enabled) continue;
+      if (poolMode === 'specific_keys' && assignedSet.size > 0 && !assignedSet.has(k.id)) continue;
+      const rawKey = decryptSecret(k.key_enc);
+      if (!rawKey) continue;
+      allCandidates.push({
+        id: k.id,
+        name: k.name,
+        apiKey: rawKey,
+        googleCloudProject: k.google_cloud_project,
+        projectScope: resolveProjectScope({ id: k.id, google_cloud_project: k.google_cloud_project }),
+        supportedModels: k.supported_models || [],
+        requestCount: k.request_count || 0,
+        isEnv: false,
+      });
+    }
+  } else {
+    // STRICT MANAGED ISOLATION: Only use platform-owned GEMINI_API_KEY pool
+    if (envKey) {
+      allCandidates.push({
+        id: ENV_GEMINI_KEY_ID,
+        name: 'GLIDE Managed AI Pool (GEMINI_API_KEY)',
+        apiKey: envKey,
+        googleCloudProject: 'managed-platform',
+        projectScope: 'env:default',
+        supportedModels: [],
+        requestCount: 0,
+        isEnv: true,
+      });
+    }
   }
 
   if (allCandidates.length === 0) {
@@ -242,12 +302,10 @@ async function resolveCandidates(
     return new Date(rl.cooldown_until).getTime() > nowMs;
   };
 
-  // Prefer keys not currently in cooldown for (projectScope, model)
   const nonCooling = allCandidates.filter((c) => !isInCooldown(c.projectScope, options.model));
 
-  // Prioritize keys confirmed to support the model (or untested/env keys) ahead of keys whose list didn't include it
   const supportsModelScore = (c: KeyCandidate): number => {
-    if (c.supportedModels.length === 0) return 1; // untested or env
+    if (c.supportedModels.length === 0) return 1;
     if (c.supportedModels.includes(options.model)) return 2;
     return 0;
   };
@@ -256,7 +314,6 @@ async function resolveCandidates(
   const sorted = [...nonCooling].sort((a, b) => {
     const supDiff = supportsModelScore(b) - supportsModelScore(a);
     if (supDiff !== 0) return supDiff;
-    if (a.isEnv !== b.isEnv) return a.isEnv ? 1 : -1; // Prefer admin-added DB keys when healthy, env key as fallback/peer
     const reqDiff = a.requestCount - b.requestCount;
     if (reqDiff !== 0) return reqDiff;
     return ((allCandidates.indexOf(a) + cursor) % allCandidates.length) - ((allCandidates.indexOf(b) + cursor) % allCandidates.length);
@@ -269,8 +326,194 @@ async function resolveCandidates(
   };
 }
 
+interface BillingReservation {
+  transactionId: string;
+  periodMonth: string;
+  creditsReserved: number;
+  balanceAfter: number;
+  usedCredits: number;
+  totalLimitCredits: number;
+}
+
+async function emitManagedQuotaAlertIfNeeded(
+  organizationId: string,
+  reservation: BillingReservation
+): Promise<void> {
+  if (reservation.totalLimitCredits <= 0) return;
+  const ratioUsed = reservation.usedCredits / reservation.totalLimitCredits;
+  if (ratioUsed < 0.8) return;
+
+  const thresholdLabel = reservation.balanceAfter <= 0 ? '100%' : '80%';
+  const recent = await db.listNotifications(organizationId);
+  const title =
+    thresholdLabel === '100%'
+      ? 'Managed AI Credits Exhausted'
+      : 'Managed AI Credits Approaching Limit (80%)';
+  const alreadyNotified = recent.some(
+    (n) => n.title === title && n.created_at.startsWith(reservation.periodMonth)
+  );
+  if (alreadyNotified) return;
+
+  const notification = await db.createNotification({
+    organization_id: organizationId,
+    type: 'ai_quota_alert',
+    title,
+    message:
+      thresholdLabel === '100%'
+        ? 'Your workspace has reached 100% of its monthly GLIDE Managed AI credits. Add a BYOK Gemini API key in Settings or upgrade your plan.'
+        : `Your workspace has used ${reservation.usedCredits} of ${reservation.totalLimitCredits} Managed AI credits this month (${reservation.balanceAfter} remaining).`,
+    sent_to_discord: false,
+    is_read: false,
+  });
+  broadcastToOrg(organizationId, 'notification:created', notification);
+}
+
+async function withManagedOperationBilling<T>(
+  organizationId: string,
+  options: {
+    userId?: string | null;
+    creditOperation: AiOperationType;
+    skipCreditCharge?: boolean;
+  },
+  fn: (ctx: {
+    aiMode: AiUsageMode;
+    wsSettings: WorkspaceAiSettings;
+    platformCfg: PlatformAiConfig;
+    reservation: BillingReservation | null;
+  }) => Promise<{
+    data: T;
+    modelUsed?: string;
+    agentSlug?: UsageAgentSlug;
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+  }>
+): Promise<T> {
+  const [wsSettings, platformCfg] = await Promise.all([
+    db.getWorkspaceAiSettings(organizationId),
+    db.getPlatformAiConfig(),
+  ]);
+
+  if (wsSettings.ai_restricted) {
+    const err = new Error(wsSettings.restriction_reason || 'AI features are currently restricted for this workspace.');
+    (err as Error & { statusCode?: number }).statusCode = 403;
+    throw err;
+  }
+
+  enforceAiRateLimit(organizationId, options.userId);
+
+  const isManagedChargeable = wsSettings.ai_mode === 'managed' && !options.skipCreditCharge;
+  let reservation: BillingReservation | null = null;
+
+  if (isManagedChargeable) {
+    const creditCost = Math.max(1, Number(platformCfg.credit_costs[options.creditOperation] ?? 1));
+    reservation = await db.reserveManagedAiCredits({
+      organizationId,
+      userId: options.userId,
+      operation: options.creditOperation,
+      creditsRequired: creditCost,
+    });
+  }
+
+  try {
+    const out = await fn({
+      aiMode: wsSettings.ai_mode,
+      wsSettings,
+      platformCfg,
+      reservation,
+    });
+
+    if (!options.skipCreditCharge) {
+      const modelUsed = out.modelUsed || wsSettings.preferred_model || platformCfg.default_model;
+      const inTok = out.inputTokens || 0;
+      const outTok = out.outputTokens || 0;
+      const totTok = out.totalTokens || inTok + outTok;
+      const estCostCents = estimateGeminiCostCents(modelUsed, inTok, outTok);
+
+      await db.logAiUsageLedger({
+        organization_id: organizationId,
+        user_id: options.userId || null,
+        ai_provider: wsSettings.ai_mode === 'byok' ? 'gemini_byok' : 'gemini_managed',
+        ai_mode: wsSettings.ai_mode,
+        agent_slug: out.agentSlug || 'system',
+        model: modelUsed,
+        operation: options.creditOperation,
+        input_tokens: inTok,
+        output_tokens: outTok,
+        total_tokens: totTok,
+        credits_consumed: reservation ? reservation.creditsReserved : 0,
+        estimated_cost_cents: estCostCents,
+        status: 'success',
+        error_message: '',
+      });
+
+      if (reservation) {
+        await emitManagedQuotaAlertIfNeeded(organizationId, reservation).catch(() => {});
+      }
+    }
+
+    return out.data;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (reservation) {
+      await db
+        .refundManagedAiCredits({
+          organizationId,
+          userId: options.userId,
+          periodMonth: reservation.periodMonth,
+          operation: options.creditOperation,
+          creditsToRefund: reservation.creditsReserved,
+          referenceTxId: reservation.transactionId,
+          reason: `Automatic refund after failed ${options.creditOperation}: ${msg}`,
+        })
+        .catch(() => {});
+
+      await db
+        .logAiUsageLedger({
+          organization_id: organizationId,
+          user_id: options.userId || null,
+          ai_provider: 'gemini_managed',
+          ai_mode: 'managed',
+          agent_slug: 'system',
+          model: wsSettings.preferred_model || platformCfg.default_model,
+          operation: options.creditOperation,
+          input_tokens: 0,
+          output_tokens: 0,
+          total_tokens: 0,
+          credits_consumed: 0,
+          estimated_cost_cents: 0,
+          status: 'refunded',
+          error_message: msg,
+        })
+        .catch(() => {});
+    } else if (!options.skipCreditCharge) {
+      await db
+        .logAiUsageLedger({
+          organization_id: organizationId,
+          user_id: options.userId || null,
+          ai_provider: wsSettings.ai_mode === 'byok' ? 'gemini_byok' : 'gemini_managed',
+          ai_mode: wsSettings.ai_mode,
+          agent_slug: 'system',
+          model: wsSettings.preferred_model || platformCfg.default_model,
+          operation: options.creditOperation,
+          input_tokens: 0,
+          output_tokens: 0,
+          total_tokens: 0,
+          credits_consumed: 0,
+          estimated_cost_cents: 0,
+          status: 'failed',
+          error_message: msg,
+        })
+        .catch(() => {});
+    }
+
+    throw err;
+  }
+}
+
 async function runSingleAttemptWithModel<T>(input: {
   organizationId: string;
+  aiMode: AiUsageMode;
   agentSlug: UsageAgentSlug;
   model: string;
   operation: string;
@@ -282,13 +525,19 @@ async function runSingleAttemptWithModel<T>(input: {
 }): Promise<{ result: T; usedKeyName: string; usedModel: string }> {
   const { eligible, allConfiguredCount, rateLimits } = await resolveCandidates(input.organizationId, {
     model: input.model,
+    aiMode: input.aiMode,
     keyPoolMode: input.keyPoolMode,
     assignedKeyIds: input.assignedKeyIds,
   });
 
   if (allConfiguredCount === 0) {
+    if (input.aiMode === 'byok') {
+      throw new Error(
+        'BYOK mode is active, but no enabled Gemini API keys are configured. Add a key in Settings → Gemini API Key Management or switch to GLIDE Managed AI.'
+      );
+    }
     throw new Error(
-      'No enabled Gemini API keys found. Add a key in Settings → Gemini API Key Management or configure GEMINI_API_KEY in server secrets.'
+      'GLIDE Managed AI pool key (GEMINI_API_KEY) is not configured on this server. Add your own key in BYOK mode or contact platform support.'
     );
   }
 
@@ -298,7 +547,6 @@ async function runSingleAttemptWithModel<T>(input: {
     );
   }
 
-  // Deduplicate by projectScope so keys sharing the same Google Cloud Project do NOT retry inside the same throttled pool
   const distinctProjectCandidates: KeyCandidate[] = [];
   const seenScopes = new Set<string>();
   for (const c of eligible) {
@@ -311,7 +559,6 @@ async function runSingleAttemptWithModel<T>(input: {
   const maxAttempts = Math.min(Math.max(1, distinctProjectCandidates.length), Math.max(1, input.maxRetries + 1));
   let lastError: unknown;
 
-  // If only 1 project exists and it gets a 503 (not 429), allow up to maxRetries bounded retries with backoff
   const canRetrySameProjectOn503 = distinctProjectCandidates.length === 1 && input.maxRetries > 0;
   const loopLimit = canRetrySameProjectOn503 ? Math.min(4, input.maxRetries + 1) : maxAttempts;
 
@@ -372,7 +619,6 @@ async function runSingleAttemptWithModel<T>(input: {
         );
         const nextErrCount = (prev?.consecutive_errors || 0) + 1;
 
-        // 429 enters project-scoped cooldown immediately so other keys in the same GCP project are skipped
         if (classified.status === 'rate_limited') {
           const cooldownMs = Math.min(10 * 60_000, 45_000 * Math.pow(2, Math.min(3, nextErrCount - 1)));
           await db.upsertRateLimit({
@@ -384,10 +630,8 @@ async function runSingleAttemptWithModel<T>(input: {
             last_status_code: 429,
             last_error: classified.message,
           });
-          // Do not spin against the same 429 project
           if (distinctProjectCandidates.length === 1) break;
         } else {
-          // 503 transient unavailable: short cooldown if switching projects, or bounded exponential backoff if retrying
           if (distinctProjectCandidates.length > 1) {
             const cooldownMs = Math.min(120_000, 15_000 * nextErrCount);
             await db.upsertRateLimit({
@@ -407,12 +651,10 @@ async function runSingleAttemptWithModel<T>(input: {
         continue;
       }
 
-      // Auth / key error: rotate to next eligible key if another distinct key exists
       if (classified.isAuthError && attempt + 1 < loopLimit) {
         continue;
       }
 
-      // Non-transient schema/bad-request error -> do not waste quota retrying
       break;
     }
   }
@@ -422,6 +664,7 @@ async function runSingleAttemptWithModel<T>(input: {
 
 async function executeGeminiWithRotation<T>(input: {
   organizationId: string;
+  aiMode?: AiUsageMode;
   agentSlug: UsageAgentSlug;
   primaryModel: string;
   fallbackModel?: string;
@@ -432,12 +675,17 @@ async function executeGeminiWithRotation<T>(input: {
   operation: string;
   fn: (ai: GoogleGenAI, activeModel: string, isFallback: boolean) => Promise<T>;
 }): Promise<T> {
-  const maxRetries = Math.min(5, Math.max(0, input.maxRetries ?? 2));
+  const [ws, platformCfg] = await Promise.all([
+    input.aiMode ? Promise.resolve({ ai_mode: input.aiMode } as WorkspaceAiSettings) : db.getWorkspaceAiSettings(input.organizationId),
+    db.getPlatformAiConfig(),
+  ]);
+  const maxRetries = Math.min(platformCfg.max_retries ?? 2, Math.max(0, input.maxRetries ?? 2));
   const retryBackoffMs = Math.min(10000, Math.max(250, input.retryBackoffMs ?? 1200));
 
   try {
     const out = await runSingleAttemptWithModel({
       organizationId: input.organizationId,
+      aiMode: ws.ai_mode,
       agentSlug: input.agentSlug,
       model: input.primaryModel,
       operation: input.operation,
@@ -462,6 +710,7 @@ async function executeGeminiWithRotation<T>(input: {
 
     const fbOut = await runSingleAttemptWithModel({
       organizationId: input.organizationId,
+      aiMode: ws.ai_mode,
       agentSlug: input.agentSlug,
       model: fbModel,
       operation: `${input.operation}:fallback`,
@@ -606,8 +855,10 @@ export async function verifyAgentModels(
     throw new Error(`Fallback model '${fb}' is not an allowed active Gemini model.`);
   }
 
+  const ws = await db.getWorkspaceAiSettings(organizationId);
   const { eligible, allConfiguredCount } = await resolveCandidates(organizationId, {
     model: preferredModel,
+    aiMode: ws.ai_mode,
     keyPoolMode: agent.config.key_pool_mode,
     assignedKeyIds: agent.config.assigned_key_ids,
   });
@@ -701,7 +952,8 @@ function mapThinkingLevel(level: string | undefined, model: string): ThinkingLev
 function buildGenerateParams(
   params: Parameters<GoogleGenAI['models']['generateContent']>[0],
   activeModel: string,
-  thinkingLevel: string | undefined
+  thinkingLevel: string | undefined,
+  limits?: { maxOutputTokens?: number; timeoutMs?: number }
 ): Parameters<GoogleGenAI['models']['generateContent']>[0] {
   const cleanConfig: Record<string, unknown> = params.config ? { ...params.config } : {};
   const mappedThinking = mapThinkingLevel(thinkingLevel, activeModel);
@@ -710,7 +962,10 @@ function buildGenerateParams(
   } else if ('thinkingConfig' in cleanConfig) {
     delete cleanConfig.thinkingConfig;
   }
-  cleanConfig.abortSignal = AbortSignal.timeout(28000);
+  if (limits?.maxOutputTokens && !cleanConfig.maxOutputTokens) {
+    cleanConfig.maxOutputTokens = Math.min(8192, Math.max(256, limits.maxOutputTokens));
+  }
+  cleanConfig.abortSignal = AbortSignal.timeout(Math.max(5000, Math.min(60000, limits?.timeoutMs ?? 28000)));
   return {
     ...params,
     model: activeModel,
@@ -757,31 +1012,56 @@ function chunkText(text: string, maxChars = 900): string[] {
   return chunks.length > 0 ? chunks : [text.slice(0, maxChars)];
 }
 
-export async function embedText(text: string, organizationId?: string): Promise<number[]> {
+export async function embedText(
+  text: string,
+  organizationId?: string,
+  opts?: { userId?: string | null; skipCreditCharge?: boolean }
+): Promise<number[]> {
   if (organizationId) {
-    return executeGeminiWithRotation({
+    return withManagedOperationBilling(
       organizationId,
-      agentSlug: 'knowledge_embedding',
-      primaryModel: 'gemini-embedding-2',
-      fallbackModel: '',
-      maxRetries: 2,
-      retryBackoffMs: 1000,
-      operation: 'embedContent',
-      fn: async (ai, activeModel) => {
-        const result = await ai.models.embedContent({
-          model: activeModel,
-          contents: text,
-          config: {
-            outputDimensionality: 768,
+      {
+        userId: opts?.userId,
+        creditOperation: 'knowledge_embedding',
+        skipCreditCharge: opts?.skipCreditCharge,
+      },
+      async ({ aiMode, platformCfg }) => {
+        const slicedText = text.slice(0, Math.min(8000, platformCfg.max_input_chars));
+        const vector = await executeGeminiWithRotation({
+          organizationId,
+          aiMode,
+          agentSlug: 'knowledge_embedding',
+          primaryModel: 'gemini-embedding-2',
+          fallbackModel: '',
+          maxRetries: platformCfg.max_retries,
+          retryBackoffMs: 1000,
+          operation: 'embedContent',
+          fn: async (ai, activeModel) => {
+            const result = await ai.models.embedContent({
+              model: activeModel,
+              contents: slicedText,
+              config: {
+                outputDimensionality: 768,
+              },
+            });
+            const values = result.embeddings?.[0]?.values || [];
+            if (values.length === 0) {
+              throw new Error('Embedding model returned empty vector.');
+            }
+            return normalizeVector768(values);
           },
         });
-        const values = result.embeddings?.[0]?.values || [];
-        if (values.length === 0) {
-          throw new Error('Embedding model returned empty vector.');
-        }
-        return normalizeVector768(values);
-      },
-    });
+        const estIn = Math.ceil(slicedText.length / 4);
+        return {
+          data: vector,
+          modelUsed: 'gemini-embedding-2',
+          agentSlug: 'knowledge_embedding',
+          inputTokens: estIn,
+          outputTokens: 0,
+          totalTokens: estIn,
+        };
+      }
+    );
   }
 
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -803,37 +1083,69 @@ export async function embedText(text: string, organizationId?: string): Promise<
   return normalizeVector768(values);
 }
 
-export async function indexKnowledgeEntry(organizationId: string, knowledgeId: string): Promise<number> {
+export async function indexKnowledgeEntry(
+  organizationId: string,
+  knowledgeId: string,
+  opts?: { userId?: string | null }
+): Promise<number> {
   const entries = await db.listKnowledge(organizationId);
   const entry = entries.find((e) => e.id === knowledgeId);
   if (!entry) throw new Error('Knowledge entry not found.');
 
   const chunks = chunkText(`${entry.title}\nCategory: ${entry.category}\n\n${entry.content}`);
-  const embeddedChunks: Array<{ chunk_index: number; chunk_text: string; embedding: number[] }> = [];
 
-  for (let i = 0; i < chunks.length; i++) {
-    const vector = await embedText(chunks[i], organizationId);
-    embeddedChunks.push({
-      chunk_index: i,
-      chunk_text: chunks[i],
-      embedding: vector,
-    });
-  }
+  return withManagedOperationBilling(
+    organizationId,
+    {
+      userId: opts?.userId,
+      creditOperation: 'knowledge_embedding',
+    },
+    async () => {
+      const embeddedChunks: Array<{ chunk_index: number; chunk_text: string; embedding: number[] }> = [];
+      let totalChars = 0;
 
-  await db.replaceKnowledgeEmbeddings(organizationId, knowledgeId, embeddedChunks);
-  await db.updateKnowledgeEntry(organizationId, knowledgeId, {
-    status: 'indexed',
-    chunk_count: embeddedChunks.length,
-  });
-  return embeddedChunks.length;
+      for (let i = 0; i < chunks.length; i++) {
+        totalChars += chunks[i].length;
+        const vector = await embedText(chunks[i], organizationId, {
+          userId: opts?.userId,
+          skipCreditCharge: true,
+        });
+        embeddedChunks.push({
+          chunk_index: i,
+          chunk_text: chunks[i],
+          embedding: vector,
+        });
+      }
+
+      await db.replaceKnowledgeEmbeddings(organizationId, knowledgeId, embeddedChunks);
+      await db.updateKnowledgeEntry(organizationId, knowledgeId, {
+        status: 'indexed',
+        chunk_count: embeddedChunks.length,
+      });
+
+      const estIn = Math.ceil(totalChars / 4);
+      return {
+        data: embeddedChunks.length,
+        modelUsed: 'gemini-embedding-2',
+        agentSlug: 'knowledge_embedding',
+        inputTokens: estIn,
+        outputTokens: 0,
+        totalTokens: estIn,
+      };
+    }
+  );
 }
 
 export async function retrieveRelevantKnowledge(
   organizationId: string,
   query: string,
-  topK = 4
+  topK = 4,
+  opts?: { userId?: string | null; skipCreditCharge?: boolean }
 ): Promise<Array<{ chunk_text: string; similarity: number }>> {
-  const queryVec = await embedText(query, organizationId);
+  const queryVec = await embedText(query, organizationId, {
+    userId: opts?.userId,
+    skipCreditCharge: opts?.skipCreditCharge,
+  });
   const supa = getSupabaseClient();
 
   if (supa) {
@@ -868,7 +1180,12 @@ export async function retrieveRelevantKnowledge(
     .slice(0, topK);
 }
 
-async function getAgentRuntime(organizationId: string, slug: AgentSlug) {
+async function getAgentRuntime(
+  organizationId: string,
+  slug: AgentSlug,
+  workspacePreferredModel?: string,
+  aiMode?: AiUsageMode
+) {
   const rec = await db.getAgentConfigBySlug(organizationId, slug);
   if (!rec) {
     throw new Error(`AI agent '${slug}' configuration missing.`);
@@ -876,8 +1193,16 @@ async function getAgentRuntime(organizationId: string, slug: AgentSlug) {
   if (!rec.agent.is_enabled) {
     throw new Error(`AI agent '${rec.agent.name}' is currently disabled in AI Agent Studio.`);
   }
+  const baseModel = sanitizeModelName(rec.config.model);
+  const effectiveModel =
+    aiMode === 'managed' &&
+    workspacePreferredModel &&
+    ALLOWED_MODELS.has(workspacePreferredModel) &&
+    rec.config.model === 'gemini-4-hydrogen'
+      ? workspacePreferredModel
+      : baseModel;
   return {
-    model: sanitizeModelName(rec.config.model),
+    model: effectiveModel,
     fallbackModel: sanitizeFallbackModel(rec.config.fallback_model),
     keyPoolMode: rec.config.key_pool_mode,
     assignedKeyIds: rec.config.assigned_key_ids,
@@ -892,11 +1217,20 @@ export async function runResearchAnalysis(
   organizationId: string,
   lead: Lead,
   sourceUrls: string[],
-  extractedMarkdown: string
+  extractedMarkdown: string,
+  opts?: { userId?: string | null }
 ): Promise<Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'>> {
-  const runtime = await getAgentRuntime(organizationId, 'research');
+  return withManagedOperationBilling(
+    organizationId,
+    {
+      userId: opts?.userId,
+      creditOperation: 'deep_research',
+    },
+    async ({ aiMode, wsSettings, platformCfg }) => {
+      const runtime = await getAgentRuntime(organizationId, 'research', wsSettings.preferred_model, aiMode);
+      const boundedMarkdown = extractedMarkdown.slice(0, Math.min(28000, platformCfg.max_input_chars));
 
-  const prompt = `Analyze this prospect using ONLY the verified lead info and crawled website pages below.
+      const prompt = `Analyze this prospect using ONLY the verified lead info and crawled website pages below.
 Do not invent services, team sizes, or website features not present in the source pages. Mark unconfirmed items in unknown_fields.
 
 PROSPECT LEAD RECORD:
@@ -911,97 +1245,113 @@ CRAWLED SOURCE URLS:
 ${sourceUrls.join('\n')}
 
 EXTRACTED WEBSITE CONTENT:
-${extractedMarkdown.slice(0, 28000)}`;
+${boundedMarkdown}`;
 
-  const response = await executeGeminiWithRotation({
-    organizationId,
-    agentSlug: 'research',
-    primaryModel: runtime.model,
-    fallbackModel: runtime.fallbackModel,
-    keyPoolMode: runtime.keyPoolMode,
-    assignedKeyIds: runtime.assignedKeyIds,
-    maxRetries: runtime.maxRetries,
-    retryBackoffMs: runtime.retryBackoffMs,
-    operation: 'research_analysis',
-    fn: (ai, activeModel) =>
-      ai.models.generateContent(
-        buildGenerateParams(
-          {
-            model: activeModel,
-            contents: prompt,
-            config: {
-              systemInstruction: runtime.systemInstruction,
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  company_overview: { type: Type.STRING },
-                  main_services: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  target_audience: { type: Type.STRING },
-                  business_positioning: { type: Type.STRING },
-                  website_observations: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  operational_challenges: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  bottleneck_hypotheses: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  opportunities: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  personalization_angles: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  recommended_framework: { type: Type.STRING, enum: ['A', 'B', 'C'] },
-                  recommended_reason: { type: Type.STRING },
-                  verified_facts: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  unknown_fields: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  confidence_score: { type: Type.INTEGER },
+      const response = await executeGeminiWithRotation({
+        organizationId,
+        aiMode,
+        agentSlug: 'research',
+        primaryModel: runtime.model,
+        fallbackModel: runtime.fallbackModel,
+        keyPoolMode: runtime.keyPoolMode,
+        assignedKeyIds: runtime.assignedKeyIds,
+        maxRetries: runtime.maxRetries,
+        retryBackoffMs: runtime.retryBackoffMs,
+        operation: 'research_analysis',
+        fn: (ai, activeModel) =>
+          ai.models.generateContent(
+            buildGenerateParams(
+              {
+                model: activeModel,
+                contents: prompt,
+                config: {
+                  systemInstruction: runtime.systemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      company_overview: { type: Type.STRING },
+                      main_services: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      target_audience: { type: Type.STRING },
+                      business_positioning: { type: Type.STRING },
+                      website_observations: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      operational_challenges: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      bottleneck_hypotheses: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      opportunities: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      personalization_angles: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      recommended_framework: { type: Type.STRING, enum: ['A', 'B', 'C'] },
+                      recommended_reason: { type: Type.STRING },
+                      verified_facts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      unknown_fields: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      confidence_score: { type: Type.INTEGER },
+                    },
+                    required: [
+                      'company_overview',
+                      'main_services',
+                      'target_audience',
+                      'business_positioning',
+                      'website_observations',
+                      'operational_challenges',
+                      'bottleneck_hypotheses',
+                      'opportunities',
+                      'personalization_angles',
+                      'recommended_framework',
+                      'recommended_reason',
+                      'verified_facts',
+                      'unknown_fields',
+                      'confidence_score',
+                    ],
+                  },
                 },
-                required: [
-                  'company_overview',
-                  'main_services',
-                  'target_audience',
-                  'business_positioning',
-                  'website_observations',
-                  'operational_challenges',
-                  'bottleneck_hypotheses',
-                  'opportunities',
-                  'personalization_angles',
-                  'recommended_framework',
-                  'recommended_reason',
-                  'verified_facts',
-                  'unknown_fields',
-                  'confidence_score',
-                ],
               },
-            },
-          },
-          activeModel,
-          runtime.thinkingLevel
-        )
-      ),
-  });
+              activeModel,
+              runtime.thinkingLevel,
+              { maxOutputTokens: platformCfg.max_output_tokens, timeoutMs: platformCfg.request_timeout_ms }
+            )
+          ),
+      });
 
-  const parsed = JSON.parse((response.text || '{}').trim()) as Record<string, unknown>;
-  const recFramework: VariantCode =
-    parsed.recommended_framework === 'B' || parsed.recommended_framework === 'C'
-      ? parsed.recommended_framework
-      : 'A';
+      const rawText = (response.text || '').trim();
+      const parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
+      const companyOverview = String(parsed.company_overview || '').trim();
+      if (!companyOverview) {
+        throw new Error('Research agent returned empty analysis.');
+      }
 
-  return {
-    company_overview: String(parsed.company_overview || ''),
-    main_services: Array.isArray(parsed.main_services) ? parsed.main_services.map(String) : [],
-    target_audience: String(parsed.target_audience || 'Unknown'),
-    business_positioning: String(parsed.business_positioning || 'Unknown'),
-    website_observations: Array.isArray(parsed.website_observations) ? parsed.website_observations.map(String) : [],
-    operational_challenges: Array.isArray(parsed.operational_challenges) ? parsed.operational_challenges.map(String) : [],
-    bottleneck_hypotheses: Array.isArray(parsed.bottleneck_hypotheses) ? parsed.bottleneck_hypotheses.map(String) : [],
-    opportunities: Array.isArray(parsed.opportunities) ? parsed.opportunities.map(String) : [],
-    personalization_angles: Array.isArray(parsed.personalization_angles) ? parsed.personalization_angles.map(String) : [],
-    recommended_framework: recFramework,
-    recommended_reason: String(parsed.recommended_reason || 'Matched to strongest verified operational trigger.'),
-    verified_facts: Array.isArray(parsed.verified_facts) ? parsed.verified_facts.map(String) : [],
-    unknown_fields: Array.isArray(parsed.unknown_fields) ? parsed.unknown_fields.map(String) : [],
-    confidence_score: Math.min(100, Math.max(0, Number(parsed.confidence_score || 0))),
-    source_urls: sourceUrls,
-    raw_markdown: extractedMarkdown.slice(0, 40000),
-  };
+      const recFramework: VariantCode =
+        parsed.recommended_framework === 'B' || parsed.recommended_framework === 'C'
+          ? parsed.recommended_framework
+          : 'A';
+
+      const usage = extractUsageMetadata(response, prompt.length, rawText.length);
+      return {
+        data: {
+          company_overview: companyOverview,
+          main_services: Array.isArray(parsed.main_services) ? parsed.main_services.map(String) : [],
+          target_audience: String(parsed.target_audience || 'Unknown'),
+          business_positioning: String(parsed.business_positioning || 'Unknown'),
+          website_observations: Array.isArray(parsed.website_observations) ? parsed.website_observations.map(String) : [],
+          operational_challenges: Array.isArray(parsed.operational_challenges) ? parsed.operational_challenges.map(String) : [],
+          bottleneck_hypotheses: Array.isArray(parsed.bottleneck_hypotheses) ? parsed.bottleneck_hypotheses.map(String) : [],
+          opportunities: Array.isArray(parsed.opportunities) ? parsed.opportunities.map(String) : [],
+          personalization_angles: Array.isArray(parsed.personalization_angles) ? parsed.personalization_angles.map(String) : [],
+          recommended_framework: recFramework,
+          recommended_reason: String(parsed.recommended_reason || 'Matched to strongest verified operational trigger.'),
+          verified_facts: Array.isArray(parsed.verified_facts) ? parsed.verified_facts.map(String) : [],
+          unknown_fields: Array.isArray(parsed.unknown_fields) ? parsed.unknown_fields.map(String) : [],
+          confidence_score: Math.min(100, Math.max(0, Number(parsed.confidence_score || 0))),
+          source_urls: sourceUrls,
+          raw_markdown: extractedMarkdown.slice(0, 40000),
+        },
+        modelUsed: runtime.model,
+        agentSlug: 'research',
+        ...usage,
+      };
+    }
+  );
 }
 
-export async function generateAndScoreVariations(
+export async function generateQuickEmailDraft(
   organizationId: string,
   input: {
     lead: Lead;
@@ -1009,7 +1359,8 @@ export async function generateAndScoreVariations(
     campaign: Campaign;
     step: EmailSequenceStep;
     previousEmails: Array<{ step_number: number; subject: string; body: string }>;
-  }
+  },
+  opts?: { userId?: string | null }
 ): Promise<
   Array<{
     variation_index: number;
@@ -1022,45 +1373,180 @@ export async function generateAndScoreVariations(
     is_selected: boolean;
   }>
 > {
-  const copyRuntime = await getAgentRuntime(organizationId, 'copywriter');
-  const qcRuntime = await getAgentRuntime(organizationId, 'quality_control');
+  return withManagedOperationBilling(
+    organizationId,
+    {
+      userId: opts?.userId,
+      creditOperation: 'quick_email',
+    },
+    async ({ aiMode, wsSettings, platformCfg }) => {
+      const copyRuntime = await getAgentRuntime(organizationId, 'copywriter', wsSettings.preferred_model, aiMode);
+      const recFramework: VariantCode = input.research?.recommended_framework || 'A';
 
-  const knowledgeQuery = `${input.lead.industry} ${input.campaign.selected_services.join(' ')} ${input.research?.main_services.join(' ') || ''} ${input.step.angle_guidance}`;
-  let knowledgeChunks: Array<{ chunk_text: string; similarity: number }> = [];
-  try {
-    knowledgeChunks = await retrieveRelevantKnowledge(organizationId, knowledgeQuery, 5);
-  } catch {
-    const fallbackEntries = await db.listKnowledge(organizationId);
-    knowledgeChunks = fallbackEntries.slice(0, 4).map((e) => ({
-      chunk_text: `${e.title}\n${e.content}`,
-      similarity: 0.5,
-    }));
-  }
+      const prompt = `Write 1 focused, high-converting cold email for Step ${input.step.step_number} of 4 using Variant ${recFramework}.
+PROSPECT:
+- First Name: ${input.lead.first_name || 'there'}
+- Last Name: ${input.lead.last_name}
+- Company: ${input.lead.company_name || 'your team'}
+- Industry: ${input.lead.industry || 'Home Services'}
+- Location: ${input.lead.location || input.lead.country}
+- Website: ${input.lead.website || 'Not provided'}
 
-  const [learnedRules, variantStats] = await Promise.all([
-    db.listLearningInsights(organizationId, true),
-    db.getVariantPerformance(organizationId),
-  ]);
+RESEARCH SUMMARY:
+${input.research ? `${input.research.company_overview}\nBottlenecks: ${input.research.bottleneck_hypotheses.slice(0, 2).join(' | ')}` : 'General trade context only — do not claim to have read their site.'}
 
-  const learnedRulesBlock =
-    learnedRules.length > 0
-      ? learnedRules
-          .slice(0, 12)
-          .map(
-            (r) =>
-              `- [${r.insight_type.toUpperCase()} | Framework ${r.framework_code} | Conf ${r.confidence}%] ${r.title}: ${r.rule_text}`
-          )
-          .join('\n')
-      : 'No historical auto-learned rules recorded yet—follow the core GLIDE Copywriting Playbook strictly.';
+CAMPAIGN:
+- Services: ${input.campaign.selected_services.join(', ')}
+- Guidance: ${input.step.angle_guidance}
+${input.previousEmails.length > 0 ? `Previous Step Subject: ${input.previousEmails[input.previousEmails.length - 1].subject}` : ''}
 
-  const variantStatsBlock = variantStats
-    .map(
-      (v) =>
-        `Variant ${v.variant_code} (${v.framework_name}): sent=${v.sent}, replies=${v.replies} (${v.reply_rate}%), positive=${v.positive_replies} (${v.positive_rate}%), bounces=${v.bounces}`
-    )
-    .join('\n');
+Constraints: 50-95 words, owner-to-owner tone, problem-first, no word "AI", no video offer, no bullet lists, mobile-safe subject line (30-48 chars, no fake Re: on Step 1).`;
 
-  const copyPrompt = `Write 3 distinct, high-converting A/B/C cold email variations for Step ${input.step.step_number} of 4.
+      const boundedPrompt = prompt.slice(0, platformCfg.max_input_chars);
+      const res = await executeGeminiWithRotation({
+        organizationId,
+        aiMode,
+        agentSlug: 'copywriter',
+        primaryModel: copyRuntime.model,
+        fallbackModel: copyRuntime.fallbackModel,
+        keyPoolMode: copyRuntime.keyPoolMode,
+        assignedKeyIds: copyRuntime.assignedKeyIds,
+        maxRetries: copyRuntime.maxRetries,
+        retryBackoffMs: copyRuntime.retryBackoffMs,
+        operation: 'generate_quick_email',
+        fn: (ai, activeModel) =>
+          ai.models.generateContent(
+            buildGenerateParams(
+              {
+                model: activeModel,
+                contents: boundedPrompt,
+                config: {
+                  systemInstruction: copyRuntime.systemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      angle_name: { type: Type.STRING },
+                      subject: { type: Type.STRING },
+                      body: { type: Type.STRING },
+                    },
+                    required: ['angle_name', 'subject', 'body'],
+                  },
+                },
+              },
+              activeModel,
+              copyRuntime.thinkingLevel,
+              { maxOutputTokens: Math.min(1024, platformCfg.max_output_tokens), timeoutMs: platformCfg.request_timeout_ms }
+            )
+          ),
+      });
+
+      const rawText = (res.text || '').trim();
+      const parsed = JSON.parse(rawText || '{}') as {
+        angle_name?: string;
+        subject?: string;
+        body?: string;
+      };
+      if (!parsed.subject?.trim() || !parsed.body?.trim()) {
+        throw new Error('Copywriter agent failed to generate quick email draft.');
+      }
+
+      const usage = extractUsageMetadata(res, boundedPrompt.length, rawText.length);
+      return {
+        data: [
+          {
+            variation_index: 1,
+            variant_code: recFramework,
+            angle_name: parsed.angle_name?.trim() || `Quick Draft (${recFramework})`,
+            subject: parsed.subject.trim(),
+            body: parsed.body.trim(),
+            score: 88,
+            evaluation_notes: 'Quick Email mode — 1 credit lightweight personalized draft.',
+            is_selected: true,
+          },
+        ],
+        modelUsed: copyRuntime.model,
+        agentSlug: 'copywriter',
+        ...usage,
+      };
+    }
+  );
+}
+
+export async function generateAndScoreVariations(
+  organizationId: string,
+  input: {
+    lead: Lead;
+    research: LeadResearch | null;
+    campaign: Campaign;
+    step: EmailSequenceStep;
+    previousEmails: Array<{ step_number: number; subject: string; body: string }>;
+  },
+  opts?: { userId?: string | null }
+): Promise<
+  Array<{
+    variation_index: number;
+    variant_code: VariantCode;
+    angle_name: string;
+    subject: string;
+    body: string;
+    score: number;
+    evaluation_notes: string;
+    is_selected: boolean;
+  }>
+> {
+  const creditOperation: AiOperationType =
+    input.step.step_number > 1 ? 'followup_sequence' : 'three_variations';
+
+  return withManagedOperationBilling(
+    organizationId,
+    {
+      userId: opts?.userId,
+      creditOperation,
+    },
+    async ({ aiMode, wsSettings, platformCfg }) => {
+      const copyRuntime = await getAgentRuntime(organizationId, 'copywriter', wsSettings.preferred_model, aiMode);
+      const qcRuntime = await getAgentRuntime(organizationId, 'quality_control', wsSettings.preferred_model, aiMode);
+
+      const knowledgeQuery = `${input.lead.industry} ${input.campaign.selected_services.join(' ')} ${input.research?.main_services.join(' ') || ''} ${input.step.angle_guidance}`;
+      let knowledgeChunks: Array<{ chunk_text: string; similarity: number }> = [];
+      try {
+        knowledgeChunks = await retrieveRelevantKnowledge(organizationId, knowledgeQuery, 5, {
+          userId: opts?.userId,
+          skipCreditCharge: true,
+        });
+      } catch {
+        const fallbackEntries = await db.listKnowledge(organizationId);
+        knowledgeChunks = fallbackEntries.slice(0, 4).map((e) => ({
+          chunk_text: `${e.title}\n${e.content}`,
+          similarity: 0.5,
+        }));
+      }
+
+      const [learnedRules, variantStats] = await Promise.all([
+        db.listLearningInsights(organizationId, true),
+        db.getVariantPerformance(organizationId),
+      ]);
+
+      const learnedRulesBlock =
+        learnedRules.length > 0
+          ? learnedRules
+              .slice(0, 12)
+              .map(
+                (r) =>
+                  `- [${r.insight_type.toUpperCase()} | Framework ${r.framework_code} | Conf ${r.confidence}%] ${r.title}: ${r.rule_text}`
+              )
+              .join('\n')
+          : 'No historical auto-learned rules recorded yet—follow the core GLIDE Copywriting Playbook strictly.';
+
+      const variantStatsBlock = variantStats
+        .map(
+          (v) =>
+            `Variant ${v.variant_code} (${v.framework_name}): sent=${v.sent}, replies=${v.replies} (${v.reply_rate}%), positive=${v.positive_replies} (${v.positive_rate}%), bounces=${v.bounces}`
+        )
+        .join('\n');
+
+      const copyPrompt = `Write 3 distinct, high-converting A/B/C cold email variations for Step ${input.step.step_number} of 4.
 Variation 1 MUST have variant_code="A" (Hyper-Personalized Research + Bottleneck Audit: personal opening, specific operational/website problem, real verified data/observations when available, why it matters, natural GLIDE Media intro, simple "you focus on jobs, we handle calls/follow-up" model, low-pressure CTA).
 Variation 2 MUST have variant_code="B" (Sharp AIDA / Operational Outcome).
 Variation 3 MUST have variant_code="C" (Ultra-Short Pattern Interrupt under 55 words).
@@ -1092,7 +1578,7 @@ CAMPAIGN CONTEXT:
 - A/B Testing Mode: ${input.campaign.ab_testing_mode}
 - Services to highlight: ${input.campaign.selected_services.join(', ')}
 - Step ${input.step.step_number} Subject Guidance: ${input.step.subject_guidance}
-- Step ${input.step.angle_guidance}
+- ${input.step.angle_guidance}
 
 PREVIOUS EMAILS IN THIS THREAD:
 ${
@@ -1121,68 +1607,72 @@ Strict Copy & Subject Line Constraints:
   * On Step 1, NEVER use fake "Re:" / "Re: our thread", marketing jargon, generic greetings ("Let's connect"), fake urgency ("Urgent", "Time-sensitive"), ALL CAPS, or exclamation marks.
   * Test 3 distinct high-reply subject styles: Variant A = question about company / company + gap ("question about [Company]" or "[Company] after-hours calls"), Variant B = first-name or operational hook ("[FirstName], missed calls after 5" or "dispatch coverage at [Company]"), Variant C = ultra-short lowercase open loop ("quick question" or "after-hours calls?").`;
 
-  const copyRes = await executeGeminiWithRotation({
-    organizationId,
-    agentSlug: 'copywriter',
-    primaryModel: copyRuntime.model,
-    fallbackModel: copyRuntime.fallbackModel,
-    keyPoolMode: copyRuntime.keyPoolMode,
-    assignedKeyIds: copyRuntime.assignedKeyIds,
-    maxRetries: copyRuntime.maxRetries,
-    retryBackoffMs: copyRuntime.retryBackoffMs,
-    operation: 'generate_variations',
-    fn: (ai, activeModel) =>
-      ai.models.generateContent(
-        buildGenerateParams(
-          {
-            model: activeModel,
-            contents: copyPrompt,
-            config: {
-              systemInstruction: copyRuntime.systemInstruction,
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  variations: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        variation_index: { type: Type.INTEGER },
-                        variant_code: { type: Type.STRING, enum: ['A', 'B', 'C'] },
-                        angle_name: { type: Type.STRING },
-                        subject: { type: Type.STRING },
-                        body: { type: Type.STRING },
+      const boundedCopyPrompt = copyPrompt.slice(0, platformCfg.max_input_chars);
+      const copyRes = await executeGeminiWithRotation({
+        organizationId,
+        aiMode,
+        agentSlug: 'copywriter',
+        primaryModel: copyRuntime.model,
+        fallbackModel: copyRuntime.fallbackModel,
+        keyPoolMode: copyRuntime.keyPoolMode,
+        assignedKeyIds: copyRuntime.assignedKeyIds,
+        maxRetries: copyRuntime.maxRetries,
+        retryBackoffMs: copyRuntime.retryBackoffMs,
+        operation: 'generate_variations',
+        fn: (ai, activeModel) =>
+          ai.models.generateContent(
+            buildGenerateParams(
+              {
+                model: activeModel,
+                contents: boundedCopyPrompt,
+                config: {
+                  systemInstruction: copyRuntime.systemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      variations: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            variation_index: { type: Type.INTEGER },
+                            variant_code: { type: Type.STRING, enum: ['A', 'B', 'C'] },
+                            angle_name: { type: Type.STRING },
+                            subject: { type: Type.STRING },
+                            body: { type: Type.STRING },
+                          },
+                          required: ['variation_index', 'variant_code', 'angle_name', 'subject', 'body'],
+                        },
                       },
-                      required: ['variation_index', 'variant_code', 'angle_name', 'subject', 'body'],
                     },
+                    required: ['variations'],
                   },
                 },
-                required: ['variations'],
               },
-            },
-          },
-          activeModel,
-          copyRuntime.thinkingLevel
-        )
-      ),
-  });
+              activeModel,
+              copyRuntime.thinkingLevel,
+              { maxOutputTokens: platformCfg.max_output_tokens, timeoutMs: platformCfg.request_timeout_ms }
+            )
+          ),
+      });
 
-  const copyParsed = JSON.parse((copyRes.text || '{}').trim()) as {
-    variations?: Array<{
-      variation_index: number;
-      variant_code: VariantCode;
-      angle_name: string;
-      subject: string;
-      body: string;
-    }>;
-  };
-  const rawVars = (copyParsed.variations || []).slice(0, 3);
-  if (rawVars.length === 0) {
-    throw new Error('Copywriter agent failed to generate variations.');
-  }
+      const copyRawText = (copyRes.text || '').trim();
+      const copyParsed = JSON.parse(copyRawText || '{}') as {
+        variations?: Array<{
+          variation_index: number;
+          variant_code: VariantCode;
+          angle_name: string;
+          subject: string;
+          body: string;
+        }>;
+      };
+      const rawVars = (copyParsed.variations || []).slice(0, 3);
+      if (rawVars.length === 0) {
+        throw new Error('Copywriter agent failed to generate variations.');
+      }
 
-  const qcPrompt = `Evaluate these 3 A/B/C email variations for ${input.lead.company_name || input.lead.email} (${input.lead.industry || 'Home Services'}).
+      const qcPrompt = `Evaluate these 3 A/B/C email variations for ${input.lead.company_name || input.lead.email} (${input.lead.industry || 'Home Services'}).
 Select the SINGLE strongest variation best suited for this specific prospect's research profile and historical performance.
 Heavily PENALIZE any variation that:
 - Sounds like a marketing agency pitching GLIDE Media upfront instead of an owner-to-owner problem-first note.
@@ -1211,79 +1701,99 @@ ${v.body}`
   )
   .join('\n\n')}`;
 
-  const qcRes = await executeGeminiWithRotation({
-    organizationId,
-    agentSlug: 'quality_control',
-    primaryModel: qcRuntime.model,
-    fallbackModel: qcRuntime.fallbackModel,
-    keyPoolMode: qcRuntime.keyPoolMode,
-    assignedKeyIds: qcRuntime.assignedKeyIds,
-    maxRetries: qcRuntime.maxRetries,
-    retryBackoffMs: qcRuntime.retryBackoffMs,
-    operation: 'quality_control_score',
-    fn: (ai, activeModel) =>
-      ai.models.generateContent(
-        buildGenerateParams(
-          {
-            model: activeModel,
-            contents: qcPrompt,
-            config: {
-              systemInstruction: qcRuntime.systemInstruction,
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  selected_variation_index: { type: Type.INTEGER },
-                  decision_rationale: { type: Type.STRING },
-                  evaluations: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        variation_index: { type: Type.INTEGER },
-                        score: { type: Type.INTEGER },
-                        evaluation_notes: { type: Type.STRING },
+      const boundedQcPrompt = qcPrompt.slice(0, platformCfg.max_input_chars);
+      const qcRes = await executeGeminiWithRotation({
+        organizationId,
+        aiMode,
+        agentSlug: 'quality_control',
+        primaryModel: qcRuntime.model,
+        fallbackModel: qcRuntime.fallbackModel,
+        keyPoolMode: qcRuntime.keyPoolMode,
+        assignedKeyIds: qcRuntime.assignedKeyIds,
+        maxRetries: qcRuntime.maxRetries,
+        retryBackoffMs: qcRuntime.retryBackoffMs,
+        operation: 'quality_control_score',
+        fn: (ai, activeModel) =>
+          ai.models.generateContent(
+            buildGenerateParams(
+              {
+                model: activeModel,
+                contents: boundedQcPrompt,
+                config: {
+                  systemInstruction: qcRuntime.systemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      selected_variation_index: { type: Type.INTEGER },
+                      decision_rationale: { type: Type.STRING },
+                      evaluations: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            variation_index: { type: Type.INTEGER },
+                            score: { type: Type.INTEGER },
+                            evaluation_notes: { type: Type.STRING },
+                          },
+                          required: ['variation_index', 'score', 'evaluation_notes'],
+                        },
                       },
-                      required: ['variation_index', 'score', 'evaluation_notes'],
                     },
+                    required: ['selected_variation_index', 'decision_rationale', 'evaluations'],
                   },
                 },
-                required: ['selected_variation_index', 'decision_rationale', 'evaluations'],
               },
-            },
-          },
-          activeModel,
-          qcRuntime.thinkingLevel
-        )
-      ),
-  });
+              activeModel,
+              qcRuntime.thinkingLevel,
+              { maxOutputTokens: Math.min(1200, platformCfg.max_output_tokens), timeoutMs: platformCfg.request_timeout_ms }
+            )
+          ),
+      });
 
-  const qcParsed = JSON.parse((qcRes.text || '{}').trim()) as {
-    selected_variation_index?: number;
-    decision_rationale?: string;
-    evaluations?: Array<{ variation_index: number; score: number; evaluation_notes: string }>;
-  };
+      const qcRawText = (qcRes.text || '').trim();
+      const qcParsed = JSON.parse(qcRawText || '{}') as {
+        selected_variation_index?: number;
+        decision_rationale?: string;
+        evaluations?: Array<{ variation_index: number; score: number; evaluation_notes: string }>;
+      };
 
-  const selectedIdx = qcParsed.selected_variation_index || rawVars[0].variation_index || 1;
-  const evalMap = new Map((qcParsed.evaluations || []).map((e) => [e.variation_index, e]));
+      const selectedIdx = qcParsed.selected_variation_index || rawVars[0].variation_index || 1;
+      const evalMap = new Map((qcParsed.evaluations || []).map((e) => [e.variation_index, e]));
 
-  return rawVars.map((v, i) => {
-    const idx = v.variation_index || i + 1;
-    const fallbackCode: VariantCode = i === 1 ? 'B' : i === 2 ? 'C' : 'A';
-    const vCode: VariantCode = v.variant_code === 'A' || v.variant_code === 'B' || v.variant_code === 'C' ? v.variant_code : fallbackCode;
-    const ev = evalMap.get(idx);
-    const rationalePrefix = idx === selectedIdx && qcParsed.decision_rationale ? `AI Auto-Pick: ${qcParsed.decision_rationale} — ` : '';
-    return {
-      variation_index: idx,
-      variant_code: vCode,
-      angle_name: v.angle_name,
-      subject: v.subject,
-      body: v.body,
-      score: Math.min(100, Math.max(0, Number(ev?.score ?? 80))),
-      evaluation_notes: `${rationalePrefix}${ev?.evaluation_notes || 'Evaluated by Quality Control Agent.'}`,
-      is_selected: idx === selectedIdx,
-    };
-  });
+      const copyUsage = extractUsageMetadata(copyRes, boundedCopyPrompt.length, copyRawText.length);
+      const qcUsage = extractUsageMetadata(qcRes, boundedQcPrompt.length, qcRawText.length);
+
+      const scored = rawVars.map((v, i) => {
+        const idx = v.variation_index || i + 1;
+        const fallbackCode: VariantCode = i === 1 ? 'B' : i === 2 ? 'C' : 'A';
+        const vCode: VariantCode =
+          v.variant_code === 'A' || v.variant_code === 'B' || v.variant_code === 'C' ? v.variant_code : fallbackCode;
+        const ev = evalMap.get(idx);
+        const rationalePrefix =
+          idx === selectedIdx && qcParsed.decision_rationale ? `AI Auto-Pick: ${qcParsed.decision_rationale} — ` : '';
+        return {
+          variation_index: idx,
+          variant_code: vCode,
+          angle_name: v.angle_name,
+          subject: v.subject,
+          body: v.body,
+          score: Math.min(100, Math.max(0, Number(ev?.score ?? 80))),
+          evaluation_notes: `${rationalePrefix}${ev?.evaluation_notes || 'Evaluated by Quality Control Agent.'}`,
+          is_selected: idx === selectedIdx,
+        };
+      });
+
+      return {
+        data: scored,
+        modelUsed: copyRuntime.model,
+        agentSlug: 'copywriter',
+        inputTokens: copyUsage.inputTokens + qcUsage.inputTokens,
+        outputTokens: copyUsage.outputTokens + qcUsage.outputTokens,
+        totalTokens: copyUsage.totalTokens + qcUsage.totalTokens,
+      };
+    }
+  );
 }
 
 export async function classifyInboundReply(
@@ -1293,204 +1803,239 @@ export async function classifyInboundReply(
     subject: string;
     bodyText: string;
     previousOutbound?: string;
-  }
+  },
+  opts?: { userId?: string | null }
 ): Promise<{
   classification: ReplyClassification;
   confidence: number;
   reason: string;
 }> {
-  const runtime = await getAgentRuntime(organizationId, 'reply_classifier');
-
-  const response = await executeGeminiWithRotation({
+  return withManagedOperationBilling(
     organizationId,
-    agentSlug: 'reply_classifier',
-    primaryModel: runtime.model,
-    fallbackModel: runtime.fallbackModel,
-    keyPoolMode: runtime.keyPoolMode,
-    assignedKeyIds: runtime.assignedKeyIds,
-    maxRetries: runtime.maxRetries,
-    retryBackoffMs: runtime.retryBackoffMs,
-    operation: 'classify_reply',
-    fn: (ai, activeModel) =>
-      ai.models.generateContent(
-        buildGenerateParams(
-          {
-            model: activeModel,
-            contents: `Classify this incoming email reply:
+    {
+      userId: opts?.userId,
+      creditOperation: 'reply_analysis',
+    },
+    async ({ aiMode, wsSettings, platformCfg }) => {
+      const runtime = await getAgentRuntime(organizationId, 'reply_classifier', wsSettings.preferred_model, aiMode);
+      const contents = `Classify this incoming email reply:
 From: ${input.fromEmail}
 Subject: ${input.subject}
 Body:
-${input.bodyText.slice(0, 6000)}
+${input.bodyText.slice(0, Math.min(6000, platformCfg.max_input_chars))}
 
 Previous outbound context:
-${(input.previousOutbound || 'Not available').slice(0, 1500)}`,
-            config: {
-              systemInstruction: runtime.systemInstruction,
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  classification: {
-                    type: Type.STRING,
-                    enum: [
-                      'Interested',
-                      'Positive',
-                      'Meeting request',
-                      'Question',
-                      'Not interested',
-                      'Objection',
-                      'Out of office',
-                      'Unsubscribe',
-                      'Bounce',
-                      'Other',
-                    ],
+${(input.previousOutbound || 'Not available').slice(0, 1500)}`;
+
+      const response = await executeGeminiWithRotation({
+        organizationId,
+        aiMode,
+        agentSlug: 'reply_classifier',
+        primaryModel: runtime.model,
+        fallbackModel: runtime.fallbackModel,
+        keyPoolMode: runtime.keyPoolMode,
+        assignedKeyIds: runtime.assignedKeyIds,
+        maxRetries: runtime.maxRetries,
+        retryBackoffMs: runtime.retryBackoffMs,
+        operation: 'classify_reply',
+        fn: (ai, activeModel) =>
+          ai.models.generateContent(
+            buildGenerateParams(
+              {
+                model: activeModel,
+                contents,
+                config: {
+                  systemInstruction: runtime.systemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      classification: {
+                        type: Type.STRING,
+                        enum: [
+                          'Interested',
+                          'Positive',
+                          'Meeting request',
+                          'Question',
+                          'Not interested',
+                          'Objection',
+                          'Out of office',
+                          'Unsubscribe',
+                          'Bounce',
+                          'Other',
+                        ],
+                      },
+                      confidence: { type: Type.INTEGER },
+                      reason: { type: Type.STRING },
+                    },
+                    required: ['classification', 'confidence', 'reason'],
                   },
-                  confidence: { type: Type.INTEGER },
-                  reason: { type: Type.STRING },
                 },
-                required: ['classification', 'confidence', 'reason'],
               },
-            },
-          },
-          activeModel,
-          runtime.thinkingLevel
-        )
-      ),
-  });
+              activeModel,
+              runtime.thinkingLevel,
+              { maxOutputTokens: Math.min(600, platformCfg.max_output_tokens), timeoutMs: platformCfg.request_timeout_ms }
+            )
+          ),
+      });
 
-  const parsed = JSON.parse((response.text || '{}').trim()) as {
-    classification?: ReplyClassification;
-    confidence?: number;
-    reason?: string;
-  };
+      const rawText = (response.text || '').trim();
+      const parsed = JSON.parse(rawText || '{}') as {
+        classification?: ReplyClassification;
+        confidence?: number;
+        reason?: string;
+      };
+      const usage = extractUsageMetadata(response, contents.length, rawText.length);
 
-  return {
-    classification: parsed.classification || 'Other',
-    confidence: Math.min(100, Math.max(0, Number(parsed.confidence ?? 75))),
-    reason: parsed.reason || 'Classified by Reply Classification Agent.',
-  };
+      return {
+        data: {
+          classification: parsed.classification || 'Other',
+          confidence: Math.min(100, Math.max(0, Number(parsed.confidence ?? 75))),
+          reason: parsed.reason || 'Classified by Reply Classification Agent.',
+        },
+        modelUsed: runtime.model,
+        agentSlug: 'reply_classifier',
+        ...usage,
+      };
+    }
+  );
 }
 
 export async function generateCampaignInsights(
   organizationId: string,
-  metricsSnapshot: Record<string, unknown>
+  metricsSnapshot: Record<string, unknown>,
+  opts?: { userId?: string | null }
 ): Promise<{
   headline: string;
   insights: Array<{ area: string; finding: string; recommendation: string }>;
 }> {
-  const runtime = await getAgentRuntime(organizationId, 'optimizer');
-
-  const response = await executeGeminiWithRotation({
+  return withManagedOperationBilling(
     organizationId,
-    agentSlug: 'optimizer',
-    primaryModel: runtime.model,
-    fallbackModel: runtime.fallbackModel,
-    keyPoolMode: runtime.keyPoolMode,
-    assignedKeyIds: runtime.assignedKeyIds,
-    maxRetries: runtime.maxRetries,
-    retryBackoffMs: runtime.retryBackoffMs,
-    operation: 'campaign_insights',
-    fn: (ai, activeModel) =>
-      ai.models.generateContent(
-        buildGenerateParams(
-          {
-            model: activeModel,
-            contents: `Analyze these real database outreach analytics and provide grounded optimization insights. If send volume is zero or very low, state that honestly and advise what initial setup or tests to run next—never fabricate performance trends.
+    {
+      userId: opts?.userId,
+      creditOperation: 'optimizer',
+    },
+    async ({ aiMode, wsSettings, platformCfg }) => {
+      const runtime = await getAgentRuntime(organizationId, 'optimizer', wsSettings.preferred_model, aiMode);
+      const contents = `Analyze these real database outreach analytics and provide grounded optimization insights. If send volume is zero or very low, state that honestly and advise what initial setup or tests to run next—never fabricate performance trends.
 
 DATABASE METRICS SNAPSHOT:
-${JSON.stringify(metricsSnapshot, null, 2)}`,
-            config: {
-              systemInstruction: runtime.systemInstruction,
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  headline: { type: Type.STRING },
-                  insights: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        area: { type: Type.STRING },
-                        finding: { type: Type.STRING },
-                        recommendation: { type: Type.STRING },
+${JSON.stringify(metricsSnapshot, null, 2).slice(0, platformCfg.max_input_chars)}`;
+
+      const response = await executeGeminiWithRotation({
+        organizationId,
+        aiMode,
+        agentSlug: 'optimizer',
+        primaryModel: runtime.model,
+        fallbackModel: runtime.fallbackModel,
+        keyPoolMode: runtime.keyPoolMode,
+        assignedKeyIds: runtime.assignedKeyIds,
+        maxRetries: runtime.maxRetries,
+        retryBackoffMs: runtime.retryBackoffMs,
+        operation: 'campaign_insights',
+        fn: (ai, activeModel) =>
+          ai.models.generateContent(
+            buildGenerateParams(
+              {
+                model: activeModel,
+                contents,
+                config: {
+                  systemInstruction: runtime.systemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      headline: { type: Type.STRING },
+                      insights: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            area: { type: Type.STRING },
+                            finding: { type: Type.STRING },
+                            recommendation: { type: Type.STRING },
+                          },
+                          required: ['area', 'finding', 'recommendation'],
+                        },
                       },
-                      required: ['area', 'finding', 'recommendation'],
                     },
+                    required: ['headline', 'insights'],
                   },
                 },
-                required: ['headline', 'insights'],
               },
-            },
-          },
-          activeModel,
-          runtime.thinkingLevel
-        )
-      ),
-  });
+              activeModel,
+              runtime.thinkingLevel,
+              { maxOutputTokens: platformCfg.max_output_tokens, timeoutMs: platformCfg.request_timeout_ms }
+            )
+          ),
+      });
 
-  const parsed = JSON.parse((response.text || '{}').trim()) as {
-    headline?: string;
-    insights?: Array<{ area: string; finding: string; recommendation: string }>;
-  };
+      const rawText = (response.text || '').trim();
+      const parsed = JSON.parse(rawText || '{}') as {
+        headline?: string;
+        insights?: Array<{ area: string; finding: string; recommendation: string }>;
+      };
+      const usage = extractUsageMetadata(response, contents.length, rawText.length);
 
-  return {
-    headline: parsed.headline || 'Optimization Analysis',
-    insights: parsed.insights || [],
-  };
+      return {
+        data: {
+          headline: parsed.headline || 'Optimization Analysis',
+          insights: parsed.insights || [],
+        },
+        modelUsed: runtime.model,
+        agentSlug: 'optimizer',
+        ...usage,
+      };
+    }
+  );
 }
 
-export async function runAutoLearnCycle(organizationId: string): Promise<{
+export async function runAutoLearnCycle(
+  organizationId: string,
+  opts?: { userId?: string | null }
+): Promise<{
   createdCount: number;
   insights: LearningInsight[];
 }> {
-  const runtime = await getAgentRuntime(organizationId, 'optimizer');
-
-  const [variantPerf, conversations, events, scheduled, existingInsights] = await Promise.all([
-    db.getVariantPerformance(organizationId),
-    db.listConversations(organizationId),
-    db.listEmailEvents(organizationId, 500),
-    db.listScheduledEmails(organizationId),
-    db.listLearningInsights(organizationId, false),
-  ]);
-
-  const replySamples = conversations.slice(0, 20).map((c) => ({
-    classification: c.classification,
-    subject: c.subject,
-    reason: c.classification_reason,
-  }));
-
-  const failedOrBounced = events
-    .filter((e) => e.event_type === 'bounced' || e.event_type === 'failed' || e.event_type === 'unsubscribed')
-    .slice(0, 15)
-    .map((e) => ({
-      event_type: e.event_type,
-      metadata: e.metadata,
-    }));
-
-  const sentSubjects = scheduled
-    .filter((s) => s.status === 'sent')
-    .slice(0, 20)
-    .map((s) => ({ variant_code: s.variant_code, step: s.step_number, subject: s.subject }));
-
-  const existingTitles = new Set(existingInsights.map((i) => i.title.trim().toLowerCase()));
-
-  const response = await executeGeminiWithRotation({
+  return withManagedOperationBilling(
     organizationId,
-    agentSlug: 'optimizer',
-    primaryModel: runtime.model,
-    fallbackModel: runtime.fallbackModel,
-    keyPoolMode: runtime.keyPoolMode,
-    assignedKeyIds: runtime.assignedKeyIds,
-    maxRetries: runtime.maxRetries,
-    retryBackoffMs: runtime.retryBackoffMs,
-    operation: 'auto_learn_cycle',
-    fn: (ai, activeModel) =>
-      ai.models.generateContent(
-        buildGenerateParams(
-          {
-            model: activeModel,
-            contents: `Perform an Auto-Learning audit of GLIDE AI outreach outcomes to derive concrete copywriting rules and mistake-prevention guardrails.
+    {
+      userId: opts?.userId,
+      creditOperation: 'optimizer',
+    },
+    async ({ aiMode, wsSettings, platformCfg }) => {
+      const runtime = await getAgentRuntime(organizationId, 'optimizer', wsSettings.preferred_model, aiMode);
+
+      const [variantPerf, conversations, events, scheduled, existingInsights] = await Promise.all([
+        db.getVariantPerformance(organizationId),
+        db.listConversations(organizationId),
+        db.listEmailEvents(organizationId, 500),
+        db.listScheduledEmails(organizationId),
+        db.listLearningInsights(organizationId, false),
+      ]);
+
+      const replySamples = conversations.slice(0, 20).map((c) => ({
+        classification: c.classification,
+        subject: c.subject,
+        reason: c.classification_reason,
+      }));
+
+      const failedOrBounced = events
+        .filter((e) => e.event_type === 'bounced' || e.event_type === 'failed' || e.event_type === 'unsubscribed')
+        .slice(0, 15)
+        .map((e) => ({
+          event_type: e.event_type,
+          metadata: e.metadata,
+        }));
+
+      const sentSubjects = scheduled
+        .filter((s) => s.status === 'sent')
+        .slice(0, 20)
+        .map((s) => ({ variant_code: s.variant_code, step: s.step_number, subject: s.subject }));
+
+      const existingTitles = new Set(existingInsights.map((i) => i.title.trim().toLowerCase()));
+
+      const contents = `Perform an Auto-Learning audit of GLIDE AI outreach outcomes to derive concrete copywriting rules and mistake-prevention guardrails.
 If live send volume is still low/zero, extract high-value baseline guardrails from the GLIDE playbook & current campaign setup, and clearly mark evidence honestly without fabricating campaign numbers.
 
 A/B VARIANT PERFORMANCE:
@@ -1508,77 +2053,107 @@ ${JSON.stringify(sentSubjects, null, 2)}
 EXISTING LEARNED RULES (DO NOT DUPLICATE):
 ${existingInsights.map((i) => `- ${i.title}: ${i.rule_text}`).join('\n') || 'None yet.'}
 
-Output 2 to 3 crisp, actionable rules.`,
-            config: {
-              systemInstruction: runtime.systemInstruction,
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  new_rules: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        insight_type: {
-                          type: Type.STRING,
-                          enum: ['winning_pattern', 'mistake_to_avoid', 'subject_rule', 'cta_rule'],
+Output 2 to 3 crisp, actionable rules.`.slice(0, platformCfg.max_input_chars);
+
+      const response = await executeGeminiWithRotation({
+        organizationId,
+        aiMode,
+        agentSlug: 'optimizer',
+        primaryModel: runtime.model,
+        fallbackModel: runtime.fallbackModel,
+        keyPoolMode: runtime.keyPoolMode,
+        assignedKeyIds: runtime.assignedKeyIds,
+        maxRetries: runtime.maxRetries,
+        retryBackoffMs: runtime.retryBackoffMs,
+        operation: 'auto_learn_cycle',
+        fn: (ai, activeModel) =>
+          ai.models.generateContent(
+            buildGenerateParams(
+              {
+                model: activeModel,
+                contents,
+                config: {
+                  systemInstruction: runtime.systemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      new_rules: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            insight_type: {
+                              type: Type.STRING,
+                              enum: ['winning_pattern', 'mistake_to_avoid', 'subject_rule', 'cta_rule'],
+                            },
+                            framework_code: { type: Type.STRING, enum: ['A', 'B', 'C', 'ALL'] },
+                            title: { type: Type.STRING },
+                            rule_text: { type: Type.STRING },
+                            evidence_summary: { type: Type.STRING },
+                            confidence: { type: Type.INTEGER },
+                          },
+                          required: ['insight_type', 'framework_code', 'title', 'rule_text', 'evidence_summary', 'confidence'],
                         },
-                        framework_code: { type: Type.STRING, enum: ['A', 'B', 'C', 'ALL'] },
-                        title: { type: Type.STRING },
-                        rule_text: { type: Type.STRING },
-                        evidence_summary: { type: Type.STRING },
-                        confidence: { type: Type.INTEGER },
                       },
-                      required: ['insight_type', 'framework_code', 'title', 'rule_text', 'evidence_summary', 'confidence'],
                     },
+                    required: ['new_rules'],
                   },
                 },
-                required: ['new_rules'],
               },
-            },
-          },
-          activeModel,
-          runtime.thinkingLevel
-        )
-      ),
-  });
+              activeModel,
+              runtime.thinkingLevel,
+              { maxOutputTokens: platformCfg.max_output_tokens, timeoutMs: platformCfg.request_timeout_ms }
+            )
+          ),
+      });
 
-  const parsed = JSON.parse((response.text || '{}').trim()) as {
-    new_rules?: Array<{
-      insight_type: LearningInsight['insight_type'];
-      framework_code: LearningInsight['framework_code'];
-      title: string;
-      rule_text: string;
-      evidence_summary: string;
-      confidence: number;
-    }>;
-  };
+      const rawText = (response.text || '').trim();
+      const parsed = JSON.parse(rawText || '{}') as {
+        new_rules?: Array<{
+          insight_type: LearningInsight['insight_type'];
+          framework_code: LearningInsight['framework_code'];
+          title: string;
+          rule_text: string;
+          evidence_summary: string;
+          confidence: number;
+        }>;
+      };
 
-  let createdCount = 0;
-  for (const r of (parsed.new_rules || []).slice(0, 4)) {
-    const key = (r.title || '').trim().toLowerCase();
-    if (!key || existingTitles.has(key)) continue;
-    existingTitles.add(key);
-    await db.createLearningInsight(organizationId, {
-      insight_type: r.insight_type || 'winning_pattern',
-      framework_code: r.framework_code || 'ALL',
-      title: r.title.trim(),
-      rule_text: r.rule_text.trim(),
-      evidence_summary: r.evidence_summary.trim(),
-      confidence: Math.min(100, Math.max(20, Number(r.confidence || 75))),
-      is_active: true,
-    });
-    createdCount++;
-  }
+      let createdCount = 0;
+      for (const r of (parsed.new_rules || []).slice(0, 4)) {
+        const key = (r.title || '').trim().toLowerCase();
+        if (!key || existingTitles.has(key)) continue;
+        existingTitles.add(key);
+        await db.createLearningInsight(organizationId, {
+          insight_type: r.insight_type || 'winning_pattern',
+          framework_code: r.framework_code || 'ALL',
+          title: r.title.trim(),
+          rule_text: r.rule_text.trim(),
+          evidence_summary: r.evidence_summary.trim(),
+          confidence: Math.min(100, Math.max(20, Number(r.confidence || 75))),
+          is_active: true,
+        });
+        createdCount++;
+      }
 
-  const insights = await db.listLearningInsights(organizationId, false);
-  broadcastToOrg(organizationId, 'learning:updated', { createdCount, total: insights.length });
-  return { createdCount, insights };
+      const insights = await db.listLearningInsights(organizationId, false);
+      broadcastToOrg(organizationId, 'learning:updated', { createdCount, total: insights.length });
+      const usage = extractUsageMetadata(response, contents.length, rawText.length);
+
+      return {
+        data: { createdCount, insights },
+        modelUsed: runtime.model,
+        agentSlug: 'optimizer',
+        ...usage,
+      };
+    }
+  );
 }
 
 export async function testAgentPrompt(input: {
   organizationId: string;
+  userId?: string | null;
   agentId?: string;
   agentSlug?: UsageAgentSlug;
   model: string;
@@ -1591,51 +2166,78 @@ export async function testAgentPrompt(input: {
   thinkingLevel: string;
   testInput: string;
 }): Promise<string> {
-  const model = sanitizeModelName(input.model);
-  const fallbackModel = sanitizeFallbackModel(input.fallbackModel);
+  return withManagedOperationBilling(
+    input.organizationId,
+    {
+      userId: input.userId,
+      creditOperation: 'assistant',
+    },
+    async ({ aiMode, wsSettings, platformCfg }) => {
+      const requestedModel = sanitizeModelName(input.model);
+      const model =
+        aiMode === 'managed' &&
+        wsSettings.preferred_model &&
+        ALLOWED_MODELS.has(wsSettings.preferred_model) &&
+        requestedModel === 'gemini-4-hydrogen'
+          ? wsSettings.preferred_model
+          : requestedModel;
+      const fallbackModel = sanitizeFallbackModel(input.fallbackModel);
 
-  let poolMode = input.keyPoolMode;
-  let assignedIds = input.assignedKeyIds;
-  let maxRetries = input.maxRetries;
-  let retryBackoffMs = input.retryBackoffMs;
-  let slug: UsageAgentSlug = input.agentSlug || 'system_test';
+      let poolMode = input.keyPoolMode;
+      let assignedIds = input.assignedKeyIds;
+      let maxRetries = input.maxRetries;
+      let retryBackoffMs = input.retryBackoffMs;
+      let slug: UsageAgentSlug = input.agentSlug || 'system_test';
 
-  if (input.agentId) {
-    const agents = await db.listAgentsWithConfigs(input.organizationId);
-    const found = agents.find((a) => a.id === input.agentId);
-    if (found) {
-      slug = found.slug;
-      poolMode = poolMode ?? found.config.key_pool_mode;
-      assignedIds = assignedIds ?? found.config.assigned_key_ids;
-      maxRetries = maxRetries ?? found.config.max_retries;
-      retryBackoffMs = retryBackoffMs ?? found.config.retry_backoff_ms;
+      if (input.agentId) {
+        const agents = await db.listAgentsWithConfigs(input.organizationId);
+        const found = agents.find((a) => a.id === input.agentId);
+        if (found) {
+          slug = found.slug;
+          poolMode = poolMode ?? found.config.key_pool_mode;
+          assignedIds = assignedIds ?? found.config.assigned_key_ids;
+          maxRetries = maxRetries ?? found.config.max_retries;
+          retryBackoffMs = retryBackoffMs ?? found.config.retry_backoff_ms;
+        }
+      }
+
+      const boundedInput = input.testInput.slice(0, platformCfg.max_input_chars);
+      const response = await executeGeminiWithRotation({
+        organizationId: input.organizationId,
+        aiMode,
+        agentSlug: slug,
+        primaryModel: model,
+        fallbackModel,
+        keyPoolMode: poolMode,
+        assignedKeyIds: assignedIds,
+        maxRetries,
+        retryBackoffMs,
+        operation: 'agent_sandbox_test',
+        fn: (ai, activeModel) =>
+          ai.models.generateContent(
+            buildGenerateParams(
+              {
+                model: activeModel,
+                contents: boundedInput,
+                config: {
+                  systemInstruction: input.systemInstructions,
+                },
+              },
+              activeModel,
+              input.thinkingLevel,
+              { maxOutputTokens: Math.min(1500, platformCfg.max_output_tokens), timeoutMs: platformCfg.request_timeout_ms }
+            )
+          ),
+      });
+
+      const outText = response.text || '';
+      const usage = extractUsageMetadata(response, boundedInput.length, outText.length);
+      return {
+        data: outText,
+        modelUsed: model,
+        agentSlug: slug,
+        ...usage,
+      };
     }
-  }
-
-  const response = await executeGeminiWithRotation({
-    organizationId: input.organizationId,
-    agentSlug: slug,
-    primaryModel: model,
-    fallbackModel,
-    keyPoolMode: poolMode,
-    assignedKeyIds: assignedIds,
-    maxRetries,
-    retryBackoffMs,
-    operation: 'agent_sandbox_test',
-    fn: (ai, activeModel) =>
-      ai.models.generateContent(
-        buildGenerateParams(
-          {
-            model: activeModel,
-            contents: input.testInput,
-            config: {
-              systemInstruction: input.systemInstructions,
-            },
-          },
-          activeModel,
-          input.thinkingLevel
-        )
-      ),
-  });
-  return response.text || '';
+  );
 }

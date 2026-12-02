@@ -102,7 +102,9 @@ function isPrivateOrLoopbackIPv4(ip: string): boolean {
 }
 
 export function validateExternalHttpUrl(rawUrl: string): URL {
-  const normalized = /^https?:\/\//i.test(rawUrl.trim()) ? rawUrl.trim() : `https://${rawUrl.trim()}`;
+  const trimmed = rawUrl.trim();
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(trimmed);
+  const normalized = hasExplicitScheme ? trimmed : `https://${trimmed}`;
   const parsed = new URL(normalized);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Only http and https URLs are permitted.');

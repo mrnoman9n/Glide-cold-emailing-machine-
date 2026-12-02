@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { CheckCircle2, History, Play, RotateCcw, Save, ShieldAlert } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import type { AgentWithConfig, SafeGeminiApiKey } from '../types.ts';
+import { PageHeader, ui } from './ui/Primitives.tsx';
 
 const GEMINI_MODELS = [
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Fast Research & Copywriting)' },
@@ -211,21 +212,22 @@ export function AgentStudioPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-white tracking-tight">AI Agent Studio</h1>
-        <p className="text-sm text-slate-400 mt-0.5">
-          Configure primary & fallback Gemini models, API key pools, retry budgets, and versioned prompts for all 5 autonomous agents.
-        </p>
-      </div>
+      <PageHeader
+        title="AI Agent Studio"
+        description="Configure primary & fallback Gemini models, API key pools, retry budgets, and versioned prompts for all 5 autonomous agents."
+      />
 
       {/* Agent Tabs */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1 bg-[#0B101E] border border-slate-800/80 rounded-lg">
+      <div className="flex flex-wrap items-center gap-1.5 p-1 bg-white dark:bg-[#0B101E] border border-[#E5E8EA] dark:border-slate-800/80 rounded-lg">
         {agents.map((a) => (
           <button
             key={a.id}
+            type="button"
             onClick={() => handleSelectAgent(a)}
             className={`px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              activeId === a.id ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
+              activeId === a.id
+                ? 'bg-[#2671F9] text-white'
+                : 'text-[#575353] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-200'
             }`}
           >
             {a.name}
@@ -237,8 +239,8 @@ export function AgentStudioPage() {
         <div
           className={`text-xs px-4 py-2.5 rounded-lg border ${
             banner.type === 'ok'
-              ? 'border-emerald-500/30 bg-emerald-950/30 text-emerald-300'
-              : 'border-rose-500/30 bg-rose-950/30 text-rose-300'
+              ? 'bg-[#E0F7EB] border-[#0F766E]/25 text-[#0F766E] dark:bg-emerald-950/30 dark:border-emerald-500/30 dark:text-emerald-300'
+              : 'bg-rose-50 border-rose-200 text-rose-700 dark:bg-rose-950/30 dark:border-rose-500/30 dark:text-rose-300'
           }`}
         >
           {banner.text}
@@ -248,13 +250,13 @@ export function AgentStudioPage() {
       {currentAgent && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Prompt, Model & Retry Editor */}
-          <div className="lg:col-span-2 bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-4 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/70">
+          <div className={`lg:col-span-2 ${ui.card} p-5 space-y-4 text-xs`}>
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#E5E8EA] dark:border-slate-800/70">
               <div>
-                <h2 className="text-sm font-semibold text-white">{currentAgent.name}</h2>
-                <p className="text-slate-400 mt-0.5">{currentAgent.description}</p>
+                <h2 className="text-sm font-semibold text-[#0F172A] dark:text-white">{currentAgent.name}</h2>
+                <p className="text-[#575353] dark:text-slate-400 mt-0.5">{currentAgent.description}</p>
               </div>
-              <label className="flex items-center gap-2 text-slate-200 cursor-pointer shrink-0">
+              <label className="flex items-center gap-2 text-[#0F172A] dark:text-slate-200 cursor-pointer shrink-0">
                 <input
                   type="checkbox"
                   checked={isEnabled}
@@ -267,12 +269,8 @@ export function AgentStudioPage() {
             {/* Preferred Model, Fallback Model, Thinking Level */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className="block text-slate-400 mb-1">Preferred Gemini Model</label>
-                <select
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
-                >
+                <label className="block text-[#575353] dark:text-slate-400 mb-1">Preferred Gemini Model</label>
+                <select value={model} onChange={(e) => setModel(e.target.value)} className={ui.input}>
                   {GEMINI_MODELS.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.label}
@@ -281,12 +279,8 @@ export function AgentStudioPage() {
                 </select>
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Fallback Model (On 429/503)</label>
-                <select
-                  value={fallbackModel}
-                  onChange={(e) => setFallbackModel(e.target.value)}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
-                >
+                <label className="block text-[#575353] dark:text-slate-400 mb-1">Fallback Model (On 429/503)</label>
+                <select value={fallbackModel} onChange={(e) => setFallbackModel(e.target.value)} className={ui.input}>
                   <option value="none">None (Fail Fast)</option>
                   {GEMINI_MODELS.map((m) => (
                     <option key={m.id} value={m.id}>
@@ -296,11 +290,11 @@ export function AgentStudioPage() {
                 </select>
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Reasoning Depth</label>
+                <label className="block text-[#575353] dark:text-slate-400 mb-1">Reasoning Depth</label>
                 <select
                   value={thinkingLevel}
                   onChange={(e) => setThinkingLevel(e.target.value as 'LOW' | 'MEDIUM' | 'HIGH')}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
+                  className={ui.input}
                 >
                   <option value="LOW">LOW (Fast)</option>
                   <option value="MEDIUM">MEDIUM (Balanced)</option>
@@ -310,32 +304,32 @@ export function AgentStudioPage() {
             </div>
 
             {/* Retry Settings & API Key Pool Assignment */}
-            <div className="border border-slate-800/70 rounded-lg bg-[#060913] p-4 space-y-3">
+            <div className={`${ui.subtleCard} p-4 space-y-3`}>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-slate-400 mb-1">API Key Pool Policy</label>
+                  <label className="block text-[#575353] dark:text-slate-400 mb-1">API Key Pool Policy</label>
                   <select
                     value={keyPoolMode}
                     onChange={(e) => setKeyPoolMode(e.target.value as 'all_eligible' | 'specific_keys')}
-                    className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white"
+                    className={ui.input}
                   >
                     <option value="all_eligible">All Eligible Keys (Auto-Rotate)</option>
                     <option value="specific_keys">Specific Assigned Keys Only</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-slate-400 mb-1">Max Retries / Key Switches</label>
+                  <label className="block text-[#575353] dark:text-slate-400 mb-1">Max Retries / Key Switches</label>
                   <input
                     type="number"
                     min={0}
                     max={5}
                     value={maxRetries}
                     onChange={(e) => setMaxRetries(Number(e.target.value))}
-                    className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono tabular-nums"
+                    className={`${ui.input} font-mono tabular-nums`}
                   />
                 </div>
                 <div>
-                  <label className="block text-slate-400 mb-1">Base Retry Backoff (ms)</label>
+                  <label className="block text-[#575353] dark:text-slate-400 mb-1">Base Retry Backoff (ms)</label>
                   <input
                     type="number"
                     min={250}
@@ -343,19 +337,19 @@ export function AgentStudioPage() {
                     step={100}
                     value={retryBackoffMs}
                     onChange={(e) => setRetryBackoffMs(Number(e.target.value))}
-                    className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono tabular-nums"
+                    className={`${ui.input} font-mono tabular-nums`}
                   />
                 </div>
               </div>
 
               {keyPoolMode === 'specific_keys' && (
-                <div className="pt-2 border-t border-slate-800/70 space-y-2">
-                  <div className="text-slate-400">Select API keys allowed for this agent:</div>
+                <div className="pt-2 border-t border-[#E5E8EA] dark:border-slate-800/70 space-y-2">
+                  <div className="text-[#575353] dark:text-slate-400">Select API keys allowed for this agent:</div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {(keysInfo?.keys || []).map((k) => (
                       <label
                         key={k.id}
-                        className="flex items-center justify-between gap-2 px-3 py-2 rounded border border-slate-800 bg-[#0B101E] cursor-pointer"
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded border border-[#E5E8EA] dark:border-slate-800 bg-white dark:bg-[#0B101E] cursor-pointer"
                       >
                         <span className="flex items-center gap-2 min-w-0">
                           <input
@@ -363,22 +357,28 @@ export function AgentStudioPage() {
                             checked={assignedKeyIds.includes(k.id)}
                             onChange={() => toggleAssignedKey(k.id)}
                           />
-                          <span className="truncate text-slate-200">{k.name}</span>
+                          <span className="truncate text-[#0F172A] dark:text-slate-200">{k.name}</span>
                         </span>
-                        <span className="font-mono text-[11px] text-slate-400 shrink-0">{k.key_hint}</span>
+                        <span className="font-mono text-[11px] text-[#575353] dark:text-slate-400 shrink-0">
+                          {k.key_hint}
+                        </span>
                       </label>
                     ))}
                     {keysInfo?.envKeyConfigured && (
-                      <label className="flex items-center justify-between gap-2 px-3 py-2 rounded border border-slate-800 bg-[#0B101E] cursor-pointer">
+                      <label className="flex items-center justify-between gap-2 px-3 py-2 rounded border border-[#E5E8EA] dark:border-slate-800 bg-white dark:bg-[#0B101E] cursor-pointer">
                         <span className="flex items-center gap-2 min-w-0">
                           <input
                             type="checkbox"
                             checked={assignedKeyIds.includes(keysInfo.envKeyId)}
                             onChange={() => toggleAssignedKey(keysInfo.envKeyId)}
                           />
-                          <span className="truncate text-slate-200">Server Env (GEMINI_API_KEY)</span>
+                          <span className="truncate text-[#0F172A] dark:text-slate-200">
+                            Server Env (GEMINI_API_KEY)
+                          </span>
                         </span>
-                        <span className="font-mono text-[11px] text-slate-400 shrink-0">{keysInfo.envKeyHint}</span>
+                        <span className="font-mono text-[11px] text-[#575353] dark:text-slate-400 shrink-0">
+                          {keysInfo.envKeyHint}
+                        </span>
                       </label>
                     )}
                   </div>
@@ -386,10 +386,10 @@ export function AgentStudioPage() {
               )}
 
               {/* Live Model Availability Verification */}
-              <div className="pt-2 border-t border-slate-800/70 flex flex-wrap items-center justify-between gap-3">
-                <div className="text-[11px] text-slate-400">
+              <div className="pt-2 border-t border-[#E5E8EA] dark:border-slate-800/70 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-[11px] text-[#575353] dark:text-slate-400">
                   Last model check:{' '}
-                  <span className="font-mono text-slate-200">
+                  <span className="font-mono text-[#0F172A] dark:text-slate-200 font-medium">
                     {currentAgent.config.last_model_check_status || 'unverified'}
                   </span>
                   {currentAgent.config.last_model_checked_at &&
@@ -399,9 +399,9 @@ export function AgentStudioPage() {
                   type="button"
                   onClick={handleVerifyModel}
                   disabled={verifyingModel}
-                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 rounded-lg inline-flex items-center gap-1.5"
+                  className={ui.btnSecondary}
                 >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#0F766E] dark:text-emerald-400" />
                   <span>{verifyingModel ? 'Checking Gemini API...' : 'Verify Model Availability'}</span>
                 </button>
               </div>
@@ -410,15 +410,15 @@ export function AgentStudioPage() {
                 <div
                   className={`p-3 rounded border text-[11px] space-y-1 ${
                     verifyResult.ok
-                      ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-200'
-                      : 'bg-rose-950/20 border-rose-500/30 text-rose-200'
+                      ? 'bg-[#E0F7EB] border-[#0F766E]/25 text-[#0F766E] dark:bg-emerald-950/20 dark:border-emerald-500/30 dark:text-emerald-200'
+                      : 'bg-rose-50 border-rose-200 text-rose-700 dark:bg-rose-950/20 dark:border-rose-500/30 dark:text-rose-200'
                   }`}
                 >
-                  <div className="font-medium flex items-center gap-1.5">
+                  <div className="font-semibold flex items-center gap-1.5">
                     {verifyResult.ok ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                      <CheckCircle2 className="w-3.5 h-3.5" />
                     ) : (
-                      <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+                      <ShieldAlert className="w-3.5 h-3.5" />
                     )}
                     <span>Verified via {verifyResult.checkedWithKeyName}</span>
                   </div>
@@ -442,8 +442,8 @@ export function AgentStudioPage() {
 
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-slate-400">System Instructions (Prompt)</label>
-                <span className="font-mono text-[11px] text-slate-500">
+                <label className="text-[#575353] dark:text-slate-400">System Instructions (Prompt)</label>
+                <span className="font-mono text-[11px] text-[#575353] dark:text-slate-500">
                   Active v{currentAgent.config.active_version}
                 </span>
               </div>
@@ -451,7 +451,7 @@ export function AgentStudioPage() {
                 rows={12}
                 value={instructions}
                 onChange={(e) => setInstructions(e.target.value)}
-                className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3.5 py-3 text-slate-100 font-mono text-[12px] leading-relaxed focus:outline-none focus:border-blue-500"
+                className={`${ui.input} font-mono text-[12px] leading-relaxed py-3`}
               />
             </div>
 
@@ -460,13 +460,9 @@ export function AgentStudioPage() {
                 value={changeNote}
                 onChange={(e) => setChangeNote(e.target.value)}
                 placeholder="Version change note (e.g. 'Assigned dedicated key pool')"
-                className="flex-1 min-w-[200px] bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
+                className={`${ui.input} flex-1 min-w-[200px]`}
               />
-              <button
-                onClick={handleSave}
-                disabled={saving}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2 whitespace-nowrap"
-              >
+              <button type="button" onClick={handleSave} disabled={saving} className={ui.btnPrimary}>
                 <Save className="w-3.5 h-3.5" />
                 <span>{saving ? 'Saving...' : 'Save Configuration'}</span>
               </button>
@@ -475,50 +471,47 @@ export function AgentStudioPage() {
 
           {/* Right Column: Live Test Sandbox + Version History */}
           <div className="space-y-6">
-            <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-3 text-xs">
-              <h3 className="text-sm font-semibold text-white">Live Prompt Sandbox</h3>
+            <div className={`${ui.card} p-5 space-y-3 text-xs`}>
+              <h3 className="text-sm font-semibold text-[#0F172A] dark:text-white">Live Prompt Sandbox</h3>
               <textarea
                 rows={4}
                 value={testInput}
                 onChange={(e) => setTestInput(e.target.value)}
-                className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-slate-200"
+                className={ui.input}
                 placeholder="Enter test prospect or email reply payload..."
               />
-              <button
-                onClick={handleTest}
-                disabled={testing}
-                className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-white font-medium rounded-lg inline-flex items-center justify-center gap-2"
-              >
-                <Play className="w-3.5 h-3.5 text-blue-400" />
+              <button type="button" onClick={handleTest} disabled={testing} className={`${ui.btnSecondary} w-full`}>
+                <Play className="w-3.5 h-3.5 text-[#2671F9]" />
                 <span>{testing ? 'Running Gemini...' : 'Run Test Prompt'}</span>
               </button>
               {testOutput && (
-                <div className="bg-[#060913] border border-slate-800 rounded-lg p-3 max-h-60 overflow-y-auto text-slate-300 whitespace-pre-wrap leading-relaxed">
+                <div className={`${ui.subtleCard} p-3 max-h-60 overflow-y-auto text-[#0F172A] dark:text-slate-300 whitespace-pre-wrap leading-relaxed`}>
                   {testOutput}
                 </div>
               )}
             </div>
 
-            <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-3 text-xs">
+            <div className={`${ui.card} p-5 space-y-3 text-xs`}>
               <div className="flex items-center gap-2">
-                <History className="w-4 h-4 text-slate-400" />
-                <h3 className="text-sm font-semibold text-white">Prompt Version History</h3>
+                <History className="w-4 h-4 text-[#575353] dark:text-slate-400" />
+                <h3 className="text-sm font-semibold text-[#0F172A] dark:text-white">Prompt Version History</h3>
               </div>
-              <div className="divide-y divide-slate-800/60 max-h-64 overflow-y-auto">
+              <div className={`${ui.tableDivider} max-h-64 overflow-y-auto`}>
                 {currentAgent.versions.map((v) => (
                   <div key={v.id} className="py-2.5 flex items-start justify-between gap-2">
                     <div>
-                      <div className="font-mono text-slate-200">
+                      <div className="font-mono font-semibold text-[#0F172A] dark:text-slate-200">
                         v{v.version_number} · {v.model}
                       </div>
-                      <div className="text-slate-400 mt-0.5">{v.change_note}</div>
-                      <div className="text-[11px] text-slate-500">
+                      <div className="text-[#575353] dark:text-slate-400 mt-0.5">{v.change_note}</div>
+                      <div className="text-[11px] text-[#575353]/80 dark:text-slate-500">
                         {v.created_by} · {new Date(v.created_at).toLocaleDateString()}
                       </div>
                     </div>
                     <button
+                      type="button"
                       onClick={() => restoreVersion(v)}
-                      className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1 shrink-0"
+                      className="text-[#2671F9] hover:underline inline-flex items-center gap-1 shrink-0 font-medium"
                     >
                       <RotateCcw className="w-3 h-3" />
                       <span>Load</span>

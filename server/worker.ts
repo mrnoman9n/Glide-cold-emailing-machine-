@@ -2,7 +2,7 @@ import { generateAndScoreVariations } from './ai.ts';
 import { newId } from './crypto.ts';
 import { db } from './db.ts';
 import { sendDiscordNotification } from './discord.ts';
-import { pollMailboxImap, sendMailViaSmtp } from './mailer.ts';
+import { pollMailboxImap, sendMailViaProvider } from './mailer.ts';
 import { researchLeadWebsite } from './research.ts';
 import { computeNextValidSendUtc, isWithinLocalSendingWindow } from './timezone.ts';
 import type { Campaign, Lead, Mailbox } from './types.ts';
@@ -34,54 +34,60 @@ async function generateStepForCampaignLead(
     return;
   }
 
-  // If lead has a website and hasn't been researched yet, research first
-  if (lead.website && lead.research_status === 'pending') {
-    try {
-      await researchLeadWebsite(organizationId, lead.id);
-    } catch {
-      // Proceed even if Firecrawl failed or is unconfigured; copywriter guards against missing facts
-    }
-  }
-
-  const research = await db.getLeadResearch(organizationId, lead.id);
   const sequences = await db.listCampaignSequences(organizationId, campaignId);
   const stepCfg = sequences.find((s) => s.step_number === stepNumber);
   if (!stepCfg) return;
 
-  await db.updateCampaignLead(organizationId, campaignLeadId, { status: 'copy_generating' });
-
   const existingVars = await db.listEmailVariations(organizationId, campaignLeadId);
-  const previousEmails: Array<{ step_number: number; subject: string; body: string }> = [];
-  for (let s = 1; s < stepNumber; s++) {
-    const selectedPrev = existingVars.find((v) => v.step_number === s && v.is_selected);
-    if (selectedPrev) {
-      previousEmails.push({
-        step_number: s,
-        subject: selectedPrev.subject,
-        body: selectedPrev.body,
-      });
+  const existingStepSelected = existingVars.find((v) => v.step_number === stepNumber && v.is_selected);
+
+  let winner = existingStepSelected;
+
+  if (!winner) {
+    // If lead has a website and hasn't been researched yet, research first
+    if (lead.website && lead.research_status === 'pending') {
+      try {
+        await researchLeadWebsite(organizationId, lead.id);
+      } catch {
+        // Proceed even if crawler failed or AI is disabled; copywriter guards against missing facts
+      }
     }
-  }
 
-  const generated = await generateAndScoreVariations(organizationId, {
-    lead,
-    research,
-    campaign,
-    step: stepCfg,
-    previousEmails,
-  });
+    const research = await db.getLeadResearch(organizationId, lead.id);
+    await db.updateCampaignLead(organizationId, campaignLeadId, { status: 'copy_generating' });
 
-  const savedVars = await db.saveEmailVariations(organizationId, campaignLeadId, stepNumber, generated);
-  const stepVars = savedVars.filter((v) => v.step_number === stepNumber);
-  let winner = stepVars.find((v) => v.is_selected) || stepVars[0];
+    const previousEmails: Array<{ step_number: number; subject: string; body: string }> = [];
+    for (let s = 1; s < stepNumber; s++) {
+      const selectedPrev = existingVars.find((v) => v.step_number === s && v.is_selected);
+      if (selectedPrev) {
+        previousEmails.push({
+          step_number: s,
+          subject: selectedPrev.subject,
+          body: selectedPrev.body,
+        });
+      }
+    }
 
-  if (campaign.ab_testing_mode === 'ab_split_rotate' && stepVars.length > 0) {
-    const allCampLeads = await db.listCampaignLeads(organizationId, campaignId);
-    const pos = Math.max(0, allCampLeads.findIndex((c) => c.id === campaignLeadId));
-    const splitTarget = stepVars[pos % stepVars.length];
-    if (splitTarget) {
-      await db.selectVariation(organizationId, splitTarget.id);
-      winner = splitTarget;
+    const generated = await generateAndScoreVariations(organizationId, {
+      lead,
+      research,
+      campaign,
+      step: stepCfg,
+      previousEmails,
+    });
+
+    const savedVars = await db.saveEmailVariations(organizationId, campaignLeadId, stepNumber, generated);
+    const stepVars = savedVars.filter((v) => v.step_number === stepNumber);
+    winner = stepVars.find((v) => v.is_selected) || stepVars[0];
+
+    if (campaign.ab_testing_mode === 'ab_split_rotate' && stepVars.length > 0) {
+      const allCampLeads = await db.listCampaignLeads(organizationId, campaignId);
+      const pos = Math.max(0, allCampLeads.findIndex((c) => c.id === campaignLeadId));
+      const splitTarget = stepVars[pos % stepVars.length];
+      if (splitTarget) {
+        await db.selectVariation(organizationId, splitTarget.id);
+        winner = splitTarget;
+      }
     }
   }
 
@@ -361,8 +367,8 @@ async function processDueEmails(): Promise<number> {
       const existingMsgs = await db.listMessages(emailRow.organization_id, conv.id);
       const lastOutbound = [...existingMsgs].reverse().find((m) => m.direction === 'outbound');
 
-      // Send actual email over SpaceMail SMTP
-      const sendRes = await sendMailViaSmtp({
+      // Send actual email over connected mailbox provider (OAuth2 or SMTP)
+      const sendRes = await sendMailViaProvider({
         mailbox,
         toEmail: lead.email,
         subject: emailRow.subject,

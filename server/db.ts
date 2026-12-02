@@ -10,14 +10,19 @@ import type {
   AgentKeyPoolMode,
   AgentSlug,
   AIAgent,
+  AiOperationType,
+  AiUsageLedgerRecord,
+  AiUsageMode,
   ApplicationSettings,
   BackgroundJob,
   Campaign,
   CampaignLead,
   Conversation,
+  CreditTransaction,
   EmailEvent,
   EmailSequenceStep,
   EmailVariation,
+  EncryptionType,
   GeminiApiKey,
   GeminiKeyStatus,
   GeminiRateLimit,
@@ -28,16 +33,28 @@ import type {
   LeadResearch,
   LearningInsight,
   Mailbox,
+  MailboxConnectionStatus,
+  MailboxConnectionType,
+  MailboxProviderType,
   Message,
   NotificationRecord,
   Organization,
+  PlatformAiConfig,
+  PlatformRole,
   PromptVersion,
   ScheduledEmail,
+  SubscriptionRecord,
+  SupportTicket,
   SuppressionRecord,
   UsageAgentSlug,
   User,
+  UserAccountStatus,
   VariantCode,
   VariantPerformance,
+  WorkspaceAiSettings,
+  WorkspaceCreditBalance,
+  WorkspaceRole,
+  WorkspaceSummary,
 } from './types.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -475,6 +492,151 @@ CREATE TABLE IF NOT EXISTS gemini_usage_logs (
   error_message TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS workspace_memberships (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'workspace_owner',
+  created_at TEXT NOT NULL,
+  UNIQUE (workspace_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS email_verification_tokens (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_states (
+  id TEXT PRIMARY KEY,
+  state_hash TEXT NOT NULL UNIQUE,
+  provider TEXT NOT NULL,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  redirect_uri TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL UNIQUE REFERENCES organizations(id) ON DELETE CASCADE,
+  plan_tier TEXT NOT NULL DEFAULT 'byok_preview',
+  status TEXT NOT NULL DEFAULT 'active',
+  monthly_price_cents INTEGER NOT NULL DEFAULT 0,
+  lead_limit INTEGER NOT NULL DEFAULT 10000,
+  mailbox_limit INTEGER NOT NULL DEFAULT 25,
+  daily_email_limit INTEGER NOT NULL DEFAULT 1000,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS support_tickets (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT,
+  user_id TEXT,
+  ticket_code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  company TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT 'General Inquiry',
+  message TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  admin_note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platform_ai_config (
+  id TEXT PRIMARY KEY,
+  managed_ai_enabled INTEGER NOT NULL DEFAULT 1,
+  default_model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+  default_monthly_credits INTEGER NOT NULL DEFAULT 150,
+  default_daily_credit_limit INTEGER NOT NULL DEFAULT 50,
+  global_daily_usd_cap_cents INTEGER NOT NULL DEFAULT 300,
+  global_monthly_usd_cap_cents INTEGER NOT NULL DEFAULT 1500,
+  max_output_tokens INTEGER NOT NULL DEFAULT 2048,
+  max_input_chars INTEGER NOT NULL DEFAULT 32000,
+  request_timeout_ms INTEGER NOT NULL DEFAULT 28000,
+  max_retries INTEGER NOT NULL DEFAULT 2,
+  credit_costs TEXT NOT NULL DEFAULT '{"quick_email":1,"three_variations":2,"followup_sequence":2,"deep_research":3,"reply_analysis":1,"knowledge_embedding":1,"optimizer":1,"assistant":1}',
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_ai_settings (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL UNIQUE REFERENCES organizations(id) ON DELETE CASCADE,
+  ai_mode TEXT NOT NULL DEFAULT 'managed',
+  preferred_model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+  monthly_credit_limit INTEGER NOT NULL DEFAULT 150,
+  daily_credit_limit INTEGER NOT NULL DEFAULT 50,
+  monthly_usd_cap_cents INTEGER NOT NULL DEFAULT 1500,
+  daily_usd_cap_cents INTEGER NOT NULL DEFAULT 300,
+  ai_restricted INTEGER NOT NULL DEFAULT 0,
+  restriction_reason TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_credit_balances (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  period_month TEXT NOT NULL,
+  allocated_credits INTEGER NOT NULL DEFAULT 150,
+  bonus_credits INTEGER NOT NULL DEFAULT 0,
+  used_credits INTEGER NOT NULL DEFAULT 0,
+  refunded_credits INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  UNIQUE (organization_id, period_month)
+);
+
+CREATE TABLE IF NOT EXISTS credit_transactions (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT,
+  period_month TEXT NOT NULL,
+  tx_type TEXT NOT NULL,
+  credits_delta INTEGER NOT NULL,
+  balance_after INTEGER NOT NULL,
+  operation TEXT NOT NULL DEFAULT '',
+  reference_id TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_usage_ledger (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT,
+  ai_provider TEXT NOT NULL,
+  ai_mode TEXT NOT NULL,
+  agent_slug TEXT NOT NULL,
+  model TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  credits_consumed INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_cents REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
 `);
 
 function ensureColumn(tableName: string, columnName: string, alterSql: string): void {
@@ -498,6 +660,81 @@ ensureColumn('agent_configurations', 'max_retries', 'max_retries INTEGER NOT NUL
 ensureColumn('agent_configurations', 'retry_backoff_ms', 'retry_backoff_ms INTEGER NOT NULL DEFAULT 1200');
 ensureColumn('agent_configurations', 'last_model_check_status', "last_model_check_status TEXT NOT NULL DEFAULT 'unverified'");
 ensureColumn('agent_configurations', 'last_model_checked_at', 'last_model_checked_at TEXT');
+
+// Batch 2 additive migrations (preserve existing rows cleanly)
+ensureColumn('users', 'workspace_role', "workspace_role TEXT NOT NULL DEFAULT 'workspace_owner'");
+ensureColumn('users', 'platform_role', "platform_role TEXT NOT NULL DEFAULT 'user'");
+ensureColumn('users', 'status', "status TEXT NOT NULL DEFAULT 'active'");
+ensureColumn('users', 'email_verified', 'email_verified INTEGER NOT NULL DEFAULT 0');
+ensureColumn('users', 'email_verified_at', 'email_verified_at TEXT');
+
+ensureColumn('mailboxes', 'provider', "provider TEXT NOT NULL DEFAULT 'spacemail'");
+ensureColumn('mailboxes', 'connection_type', "connection_type TEXT NOT NULL DEFAULT 'smtp_imap'");
+ensureColumn('mailboxes', 'connection_status', "connection_status TEXT NOT NULL DEFAULT 'connected'");
+ensureColumn('mailboxes', 'smtp_encryption', "smtp_encryption TEXT NOT NULL DEFAULT 'ssl'");
+ensureColumn('mailboxes', 'imap_encryption', "imap_encryption TEXT NOT NULL DEFAULT 'ssl'");
+ensureColumn('mailboxes', 'encrypted_access_token', "encrypted_access_token TEXT NOT NULL DEFAULT ''");
+ensureColumn('mailboxes', 'encrypted_refresh_token', "encrypted_refresh_token TEXT NOT NULL DEFAULT ''");
+ensureColumn('mailboxes', 'token_expires_at', 'token_expires_at TEXT');
+ensureColumn('mailboxes', 'oauth_scopes', "oauth_scopes TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('mailboxes', 'replies_received', 'replies_received INTEGER NOT NULL DEFAULT 0');
+ensureColumn('mailboxes', 'last_sync_at', 'last_sync_at TEXT');
+ensureColumn('lead_research', 'crawl_provider', "crawl_provider TEXT NOT NULL DEFAULT ''");
+ensureColumn('lead_research', 'content_hash', "content_hash TEXT NOT NULL DEFAULT ''");
+
+function syncBatch2MultiTenantBackfill(): void {
+  const now = new Date().toISOString();
+  const users = sqlite
+    .prepare('SELECT id, organization_id, email, role, platform_role, is_active, status, created_at FROM users ORDER BY created_at ASC')
+    .all() as Array<{
+      id: string;
+      organization_id: string;
+      email: string;
+      role: string;
+      platform_role: string;
+      is_active: number;
+      status: string;
+      created_at: string;
+    }>;
+
+  const hasSuperAdmin = users.some((u) => u.platform_role === 'super_admin');
+  const superAdminEnv = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase() || '';
+
+  for (let i = 0; i < users.length; i++) {
+    const u = users[i];
+    const wsRole: WorkspaceRole = u.role === 'member' ? 'workspace_member' : 'workspace_owner';
+    sqlite.prepare('UPDATE users SET workspace_role = ? WHERE id = ?').run(wsRole, u.id);
+    if (!u.is_active && u.status === 'active') {
+      sqlite.prepare("UPDATE users SET status = 'suspended' WHERE id = ?").run(u.id);
+    }
+    if (!hasSuperAdmin && ((superAdminEnv && u.email === superAdminEnv) || (!superAdminEnv && i === 0 && u.role === 'owner'))) {
+      sqlite.prepare("UPDATE users SET platform_role = 'super_admin', email_verified = 1 WHERE id = ?").run(u.id);
+    }
+    sqlite
+      .prepare('INSERT OR IGNORE INTO workspace_memberships (id, workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(newId(), u.organization_id, u.id, wsRole, u.created_at || now);
+  }
+
+  const orgs = sqlite.prepare('SELECT id, created_at FROM organizations').all() as Array<{ id: string; created_at: string }>;
+  for (const org of orgs) {
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO subscriptions (id, organization_id, plan_tier, status, monthly_price_cents, lead_limit, mailbox_limit, daily_email_limit, created_at, updated_at)
+         VALUES (?, ?, 'byok_preview', 'active', 0, 10000, 25, 1000, ?, ?)`
+      )
+      .run(newId(), org.id, org.created_at || now, now);
+  }
+
+  // Backfill provider column for legacy mailboxes based on smtp_host
+  sqlite
+    .prepare("UPDATE mailboxes SET provider = 'gmail_app' WHERE provider = 'spacemail' AND (smtp_host LIKE '%gmail%' OR smtp_host LIKE '%googlemail%')")
+    .run();
+  sqlite
+    .prepare("UPDATE mailboxes SET provider = 'custom_smtp' WHERE provider = 'spacemail' AND smtp_host <> 'mail.spacemail.com'")
+    .run();
+}
+
+syncBatch2MultiTenantBackfill();
 
 function syncUpgradedDefaultsForSqlite(): void {
   const orgs = sqlite.prepare('SELECT id FROM organizations').all() as Array<{ id: string }>;
@@ -698,29 +935,101 @@ function mapResearchRow(r: Record<string, unknown>): LeadResearch {
     confidence_score: Number(r.confidence_score || 0),
     source_urls: parseJson<string[]>(r.source_urls, []),
     raw_markdown: String(r.raw_markdown || ''),
+    crawl_provider: String(r.crawl_provider || ''),
+    content_hash: String(r.content_hash || ''),
     created_at: String(r.created_at),
     updated_at: String(r.updated_at),
   };
 }
 
+function mapUserRow(r: Record<string, unknown>, organizationName?: string): User & { organization_name: string } {
+  const legacyRole = (r.role as User['role']) || 'member';
+  const workspaceRole: WorkspaceRole =
+    r.workspace_role === 'workspace_owner' || r.workspace_role === 'workspace_member'
+      ? (r.workspace_role as WorkspaceRole)
+      : legacyRole === 'member'
+      ? 'workspace_member'
+      : 'workspace_owner';
+  const platformRole: PlatformRole = r.platform_role === 'super_admin' ? 'super_admin' : 'user';
+  const isActive = Boolean(r.is_active ?? true);
+  const status: UserAccountStatus =
+    r.status === 'suspended' || !isActive ? 'suspended' : 'active';
+
+  return {
+    id: String(r.id),
+    organization_id: String(r.organization_id),
+    email: String(r.email),
+    full_name: String(r.full_name || ''),
+    role: legacyRole,
+    workspace_role: workspaceRole,
+    platform_role: platformRole,
+    status,
+    email_verified: Boolean(r.email_verified),
+    email_verified_at: r.email_verified_at ? String(r.email_verified_at) : null,
+    password_hash: String(r.password_hash || ''),
+    is_active: isActive && status === 'active',
+    last_login_at: r.last_login_at ? String(r.last_login_at) : null,
+    created_at: String(r.created_at),
+    organization_name: organizationName || String(r.organization_name || 'GLIDE Workspace'),
+  };
+}
+
+function inferProviderFromHost(smtpHost: string, connType?: unknown): MailboxProviderType {
+  if (connType === 'oauth2') {
+    const h = (smtpHost || '').toLowerCase();
+    return h.includes('microsoft') || h.includes('graph') ? 'microsoft_oauth' : 'google_oauth';
+  }
+  const h = (smtpHost || '').toLowerCase();
+  if (h.includes('gmail') || h.includes('googlemail')) return 'gmail_app';
+  if (h.includes('spacemail')) return 'spacemail';
+  if (h.includes('zoho')) return 'zoho';
+  if (h.includes('fastmail')) return 'fastmail';
+  if (h.includes('titan')) return 'titan';
+  if (h.includes('yahoo')) return 'yahoo';
+  if (h.includes('mail.me.com')) return 'icloud';
+  return 'custom_smtp';
+}
+
 function mapMailboxRow(r: Record<string, unknown>): Mailbox {
+  const smtpHost = String(r.smtp_host || 'mail.spacemail.com');
+  const smtpPort = Number(r.smtp_port || 465);
+  const imapHost = String(r.imap_host || 'mail.spacemail.com');
+  const imapPort = Number(r.imap_port || 993);
+  const connectionType: MailboxConnectionType = r.connection_type === 'oauth2' ? 'oauth2' : 'smtp_imap';
+  const provider = (r.provider as MailboxProviderType) || inferProviderFromHost(smtpHost, connectionType);
+
   return {
     id: String(r.id),
     organization_id: String(r.organization_id),
     email: String(r.email),
     display_name: String(r.display_name || ''),
-    smtp_host: String(r.smtp_host),
-    smtp_port: Number(r.smtp_port),
-    smtp_user: String(r.smtp_user),
-    smtp_pass_enc: String(r.smtp_pass_enc),
-    imap_host: String(r.imap_host),
-    imap_port: Number(r.imap_port),
-    imap_user: String(r.imap_user),
-    imap_pass_enc: String(r.imap_pass_enc),
-    daily_limit: Number(r.daily_limit),
-    sent_today: Number(r.sent_today),
-    total_sent: Number(r.total_sent),
-    last_reset_date: String(r.last_reset_date),
+    provider,
+    connection_type: connectionType,
+    connection_status:
+      (r.connection_status as MailboxConnectionStatus) ||
+      (r.health_status === 'error' ? 'error' : r.is_enabled === 0 || r.is_enabled === false ? 'disconnected' : 'connected'),
+    smtp_host: smtpHost,
+    smtp_port: smtpPort,
+    smtp_encryption:
+      (r.smtp_encryption as EncryptionType) || (smtpPort === 465 ? 'ssl' : smtpPort === 587 ? 'starttls' : 'none'),
+    smtp_user: String(r.smtp_user || ''),
+    smtp_pass_enc: String(r.smtp_pass_enc || ''),
+    imap_host: imapHost,
+    imap_port: imapPort,
+    imap_encryption:
+      (r.imap_encryption as EncryptionType) || (imapPort === 993 ? 'ssl' : 'starttls'),
+    imap_user: String(r.imap_user || ''),
+    imap_pass_enc: String(r.imap_pass_enc || ''),
+    encrypted_access_token: String(r.encrypted_access_token || ''),
+    encrypted_refresh_token: String(r.encrypted_refresh_token || ''),
+    token_expires_at: r.token_expires_at ? String(r.token_expires_at) : null,
+    oauth_scopes: parseJson<string[]>(r.oauth_scopes, []),
+    daily_limit: Number(r.daily_limit || 30),
+    sent_today: Number(r.sent_today || 0),
+    total_sent: Number(r.total_sent || 0),
+    replies_received: Number(r.replies_received || 0),
+    last_reset_date: String(r.last_reset_date || ''),
+    last_sync_at: r.last_sync_at ? String(r.last_sync_at) : null,
     is_enabled: Boolean(r.is_enabled),
     health_status: (r.health_status as Mailbox['health_status']) || 'unverified',
     last_checked_at: r.last_checked_at ? String(r.last_checked_at) : null,
@@ -768,20 +1077,35 @@ export const db = {
     fullName: string;
     email: string;
     passwordHash: string;
+    platformRole?: PlatformRole;
+    emailVerified?: boolean;
   }): Promise<{ org: Organization; user: User }> {
     const now = nowIso();
+    const cleanEmail = input.email.trim().toLowerCase();
+    const superAdminEnv = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase() || '';
+    const platformRole: PlatformRole =
+      input.platformRole === 'super_admin' || (superAdminEnv && cleanEmail === superAdminEnv)
+        ? 'super_admin'
+        : 'user';
+
     const org: Organization = {
       id: newId(),
       name: input.orgName.trim(),
       slug: `${input.orgName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}-${Math.floor(Math.random() * 9000 + 1000)}`,
       created_at: now,
     };
+    const emailVerified = Boolean(input.emailVerified);
     const user: User = {
       id: newId(),
       organization_id: org.id,
-      email: input.email.trim().toLowerCase(),
+      email: cleanEmail,
       full_name: input.fullName.trim(),
       role: 'owner',
+      workspace_role: 'workspace_owner',
+      platform_role: platformRole,
+      status: 'active',
+      email_verified: emailVerified,
+      email_verified_at: emailVerified ? now : null,
       password_hash: input.passwordHash,
       is_active: true,
       last_login_at: now,
@@ -793,13 +1117,33 @@ export const db = {
       if (orgErr) throw new Error(orgErr.message);
       const { error: userErr } = await supabaseClient.from('users').insert(user);
       if (userErr) throw new Error(userErr.message);
+      await supabaseClient.from('workspace_memberships').insert({
+        id: newId(),
+        workspace_id: org.id,
+        user_id: user.id,
+        role: 'workspace_owner',
+        created_at: now,
+      });
+      await supabaseClient.from('subscriptions').insert({
+        id: newId(),
+        organization_id: org.id,
+        plan_tier: 'byok_preview',
+        status: 'active',
+        monthly_price_cents: 0,
+        lead_limit: 10000,
+        mailbox_limit: 25,
+        daily_email_limit: 1000,
+        created_at: now,
+        updated_at: now,
+      });
     } else {
       sqlite
         .prepare('INSERT INTO organizations (id, name, slug, created_at) VALUES (?, ?, ?, ?)')
         .run(org.id, org.name, org.slug, org.created_at);
       sqlite
         .prepare(
-          'INSERT INTO users (id, organization_id, email, full_name, role, password_hash, is_active, last_login_at, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)'
+          `INSERT INTO users (id, organization_id, email, full_name, role, workspace_role, platform_role, status, email_verified, email_verified_at, password_hash, is_active, last_login_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 1, ?, ?)`
         )
         .run(
           user.id,
@@ -807,14 +1151,137 @@ export const db = {
           user.email,
           user.full_name,
           user.role,
+          user.workspace_role,
+          user.platform_role,
+          user.email_verified ? 1 : 0,
+          user.email_verified_at,
           user.password_hash,
           user.last_login_at,
           user.created_at
         );
+      sqlite
+        .prepare('INSERT INTO workspace_memberships (id, workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(newId(), org.id, user.id, 'workspace_owner', now);
+      sqlite
+        .prepare(
+          `INSERT INTO subscriptions (id, organization_id, plan_tier, status, monthly_price_cents, lead_limit, mailbox_limit, daily_email_limit, created_at, updated_at)
+           VALUES (?, ?, 'byok_preview', 'active', 0, 10000, 25, 1000, ?, ?)`
+        )
+        .run(newId(), org.id, now, now);
     }
 
     await this.seedOrganizationDefaults(org.id, user.email);
     return { org, user };
+  },
+
+  async createWorkspaceForUser(userId: string, orgName: string, userEmail: string): Promise<WorkspaceSummary> {
+    const now = nowIso();
+    const org: Organization = {
+      id: newId(),
+      name: orgName.trim(),
+      slug: `${orgName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}-${Math.floor(Math.random() * 9000 + 1000)}`,
+      created_at: now,
+    };
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error: orgErr } = await supabaseClient.from('organizations').insert(org);
+      if (orgErr) throw new Error(orgErr.message);
+      await supabaseClient.from('workspace_memberships').insert({
+        id: newId(),
+        workspace_id: org.id,
+        user_id: userId,
+        role: 'workspace_owner',
+        created_at: now,
+      });
+      await supabaseClient.from('subscriptions').insert({
+        id: newId(),
+        organization_id: org.id,
+        plan_tier: 'byok_preview',
+        status: 'active',
+        monthly_price_cents: 0,
+        lead_limit: 10000,
+        mailbox_limit: 25,
+        daily_email_limit: 1000,
+        created_at: now,
+        updated_at: now,
+      });
+    } else {
+      sqlite
+        .prepare('INSERT INTO organizations (id, name, slug, created_at) VALUES (?, ?, ?, ?)')
+        .run(org.id, org.name, org.slug, org.created_at);
+      sqlite
+        .prepare('INSERT INTO workspace_memberships (id, workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(newId(), org.id, userId, 'workspace_owner', now);
+      sqlite
+        .prepare(
+          `INSERT INTO subscriptions (id, organization_id, plan_tier, status, monthly_price_cents, lead_limit, mailbox_limit, daily_email_limit, created_at, updated_at)
+           VALUES (?, ?, 'byok_preview', 'active', 0, 10000, 25, 1000, ?, ?)`
+        )
+        .run(newId(), org.id, now, now);
+    }
+    await this.seedOrganizationDefaults(org.id, userEmail);
+    return { id: org.id, name: org.name, slug: org.slug, role: 'workspace_owner' };
+  },
+
+  async listUserWorkspaces(userId: string): Promise<WorkspaceSummary[]> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('workspace_memberships')
+        .select('role, organizations(id, name, slug)')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: true });
+      return (data || [])
+        .map((r) => {
+          const org = r.organizations as { id?: string; name?: string; slug?: string } | null;
+          if (!org?.id) return null;
+          return {
+            id: org.id,
+            name: org.name || 'Workspace',
+            slug: org.slug || '',
+            role: (r.role as WorkspaceRole) || 'workspace_member',
+          };
+        })
+        .filter((x): x is WorkspaceSummary => Boolean(x));
+    }
+    const rows = sqlite
+      .prepare(
+        `SELECT o.id, o.name, o.slug, m.role
+         FROM workspace_memberships m
+         JOIN organizations o ON o.id = m.workspace_id
+         WHERE m.user_id = ?
+         ORDER BY m.created_at ASC`
+      )
+      .all(userId) as Array<{ id: string; name: string; slug: string; role: WorkspaceRole }>;
+    return rows;
+  },
+
+  async getWorkspaceMembership(workspaceId: string, userId: string): Promise<{ role: WorkspaceRole } | null> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('workspace_memberships')
+        .select('role')
+        .eq('workspace_id', workspaceId)
+        .eq('user_id', userId)
+        .maybeSingle();
+      return data ? { role: data.role as WorkspaceRole } : null;
+    }
+    const row = sqlite
+      .prepare('SELECT role FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?')
+      .get(workspaceId, userId) as { role: WorkspaceRole } | undefined;
+    return row ? { role: row.role } : null;
+  },
+
+  async switchActiveSessionWorkspace(tokenHash: string, userId: string, workspaceId: string): Promise<boolean> {
+    const membership = await this.getWorkspaceMembership(workspaceId, userId);
+    if (!membership) return false;
+    const legacyRole: User['role'] = membership.role === 'workspace_owner' ? 'owner' : 'member';
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('user_sessions').update({ organization_id: workspaceId }).eq('token_hash', tokenHash).eq('user_id', userId);
+      await supabaseClient.from('users').update({ organization_id: workspaceId, workspace_role: membership.role, role: legacyRole }).eq('id', userId);
+    } else {
+      sqlite.prepare('UPDATE user_sessions SET organization_id = ? WHERE token_hash = ? AND user_id = ?').run(workspaceId, tokenHash, userId);
+      sqlite.prepare('UPDATE users SET organization_id = ?, workspace_role = ?, role = ? WHERE id = ?').run(workspaceId, membership.role, legacyRole, userId);
+    }
+    return true;
   },
 
   async seedOrganizationDefaults(organizationId: string, createdBy: string): Promise<void> {
@@ -930,18 +1397,7 @@ export const db = {
         .maybeSingle();
       if (!data) return null;
       const orgRel = data.organizations as { name?: string } | null;
-      return {
-        id: data.id,
-        organization_id: data.organization_id,
-        email: data.email,
-        full_name: data.full_name,
-        role: data.role,
-        password_hash: data.password_hash,
-        is_active: Boolean(data.is_active),
-        last_login_at: data.last_login_at,
-        created_at: data.created_at,
-        organization_name: orgRel?.name || 'GLIDE Media',
-      };
+      return mapUserRow(data as Record<string, unknown>, orgRel?.name || 'GLIDE Workspace');
     }
     const row = sqlite
       .prepare(
@@ -952,18 +1408,30 @@ export const db = {
       )
       .get(norm) as (Record<string, unknown> & { organization_name: string }) | undefined;
     if (!row) return null;
-    return {
-      id: String(row.id),
-      organization_id: String(row.organization_id),
-      email: String(row.email),
-      full_name: String(row.full_name),
-      role: row.role as User['role'],
-      password_hash: String(row.password_hash),
-      is_active: Boolean(row.is_active),
-      last_login_at: row.last_login_at ? String(row.last_login_at) : null,
-      created_at: String(row.created_at),
-      organization_name: String(row.organization_name),
-    };
+    return mapUserRow(row, String(row.organization_name));
+  },
+
+  async findUserById(userId: string): Promise<(User & { organization_name: string }) | null> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('users')
+        .select('*, organizations(name)')
+        .eq('id', userId)
+        .maybeSingle();
+      if (!data) return null;
+      const orgRel = data.organizations as { name?: string } | null;
+      return mapUserRow(data as Record<string, unknown>, orgRel?.name || 'GLIDE Workspace');
+    }
+    const row = sqlite
+      .prepare(
+        `SELECT u.*, o.name as organization_name
+         FROM users u
+         JOIN organizations o ON o.id = u.organization_id
+         WHERE u.id = ?`
+      )
+      .get(userId) as (Record<string, unknown> & { organization_name: string }) | undefined;
+    if (!row) return null;
+    return mapUserRow(row, String(row.organization_name));
   },
 
   async createTeamUser(input: {
@@ -974,12 +1442,18 @@ export const db = {
     password_hash: string;
   }): Promise<User> {
     const now = nowIso();
+    const workspaceRole: WorkspaceRole = input.role === 'member' ? 'workspace_member' : 'workspace_owner';
     const user: User = {
       id: newId(),
       organization_id: input.organization_id,
       email: input.email.trim().toLowerCase(),
       full_name: input.full_name.trim(),
       role: input.role,
+      workspace_role: workspaceRole,
+      platform_role: 'user',
+      status: 'active',
+      email_verified: false,
+      email_verified_at: null,
       password_hash: input.password_hash,
       is_active: true,
       last_login_at: null,
@@ -988,12 +1462,32 @@ export const db = {
     if (supabaseClient && activeDriver === 'supabase') {
       const { error } = await supabaseClient.from('users').insert(user);
       if (error) throw new Error(error.message);
+      await supabaseClient.from('workspace_memberships').insert({
+        id: newId(),
+        workspace_id: input.organization_id,
+        user_id: user.id,
+        role: workspaceRole,
+        created_at: now,
+      });
     } else {
       sqlite
         .prepare(
-          'INSERT INTO users (id, organization_id, email, full_name, role, password_hash, is_active, last_login_at, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?)'
+          `INSERT INTO users (id, organization_id, email, full_name, role, workspace_role, platform_role, status, email_verified, email_verified_at, password_hash, is_active, last_login_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'user', 'active', 0, NULL, ?, 1, NULL, ?)`
         )
-        .run(user.id, user.organization_id, user.email, user.full_name, user.role, user.password_hash, now);
+        .run(
+          user.id,
+          user.organization_id,
+          user.email,
+          user.full_name,
+          user.role,
+          user.workspace_role,
+          user.password_hash,
+          now
+        );
+      sqlite
+        .prepare('INSERT INTO workspace_memberships (id, workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(newId(), input.organization_id, user.id, workspaceRole, now);
     }
     return user;
   },
@@ -1002,26 +1496,284 @@ export const db = {
     if (supabaseClient && activeDriver === 'supabase') {
       const { data } = await supabaseClient
         .from('users')
-        .select('id, organization_id, email, full_name, role, is_active, last_login_at, created_at')
+        .select('id, organization_id, email, full_name, role, workspace_role, platform_role, status, email_verified, email_verified_at, is_active, last_login_at, created_at')
         .eq('organization_id', organizationId)
         .order('created_at', { ascending: true });
-      return (data || []) as Array<Omit<User, 'password_hash'>>;
+      return (data || []).map((r) => {
+        const mapped = mapUserRow(r as Record<string, unknown>);
+        const { password_hash: _ph, organization_name: _on, ...rest } = mapped;
+        return rest;
+      });
     }
     const rows = sqlite
       .prepare(
-        'SELECT id, organization_id, email, full_name, role, is_active, last_login_at, created_at FROM users WHERE organization_id = ? ORDER BY created_at ASC'
+        'SELECT id, organization_id, email, full_name, role, workspace_role, platform_role, status, email_verified, email_verified_at, is_active, last_login_at, created_at FROM users WHERE organization_id = ? ORDER BY created_at ASC'
       )
       .all(organizationId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      organization_id: String(r.organization_id),
-      email: String(r.email),
-      full_name: String(r.full_name),
-      role: r.role as User['role'],
-      is_active: Boolean(r.is_active),
-      last_login_at: r.last_login_at ? String(r.last_login_at) : null,
-      created_at: String(r.created_at),
-    }));
+    return rows.map((r) => {
+      const mapped = mapUserRow(r);
+      const { password_hash: _ph, organization_name: _on, ...rest } = mapped;
+      return rest;
+    });
+  },
+
+  async updateUserProfile(
+    userId: string,
+    patch: { full_name?: string; email?: string; email_verified?: boolean; email_verified_at?: string | null }
+  ): Promise<(User & { organization_name: string }) | null> {
+    const existing = await this.findUserById(userId);
+    if (!existing) return null;
+    const nextName = patch.full_name !== undefined ? patch.full_name.trim() : existing.full_name;
+    const nextEmail = patch.email !== undefined ? patch.email.trim().toLowerCase() : existing.email;
+    const nextVerified = patch.email_verified !== undefined ? patch.email_verified : existing.email_verified;
+    const nextVerifiedAt =
+      patch.email_verified_at !== undefined ? patch.email_verified_at : existing.email_verified_at;
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient
+        .from('users')
+        .update({
+          full_name: nextName,
+          email: nextEmail,
+          email_verified: nextVerified,
+          email_verified_at: nextVerifiedAt,
+        })
+        .eq('id', userId);
+      if (error) throw new Error(error.message);
+    } else {
+      sqlite
+        .prepare('UPDATE users SET full_name = ?, email = ?, email_verified = ?, email_verified_at = ? WHERE id = ?')
+        .run(nextName, nextEmail, nextVerified ? 1 : 0, nextVerifiedAt, userId);
+    }
+    return this.findUserById(userId);
+  },
+
+  async updateUserPassword(userId: string, passwordHash: string): Promise<void> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient.from('users').update({ password_hash: passwordHash }).eq('id', userId);
+      if (error) throw new Error(error.message);
+    } else {
+      sqlite.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, userId);
+    }
+  },
+
+  async revokeUserSessions(userId: string, exceptTokenHash?: string): Promise<void> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      let query = supabaseClient.from('user_sessions').delete().eq('user_id', userId);
+      if (exceptTokenHash) {
+        query = query.neq('token_hash', exceptTokenHash);
+      }
+      await query;
+    } else if (exceptTokenHash) {
+      sqlite.prepare('DELETE FROM user_sessions WHERE user_id = ? AND token_hash <> ?').run(userId, exceptTokenHash);
+    } else {
+      sqlite.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+    }
+  },
+
+  async deleteUserAccount(userId: string): Promise<void> {
+    const user = await this.findUserById(userId);
+    if (!user) return;
+    const workspaces = await this.listUserWorkspaces(userId);
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('user_sessions').delete().eq('user_id', userId);
+      await supabaseClient.from('users').delete().eq('id', userId);
+      for (const ws of workspaces) {
+        const { count } = await supabaseClient
+          .from('workspace_memberships')
+          .select('id', { count: 'exact', head: true })
+          .eq('workspace_id', ws.id);
+        if ((count || 0) === 0) {
+          await supabaseClient.from('organizations').delete().eq('id', ws.id);
+        }
+      }
+    } else {
+      sqlite.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+      sqlite.prepare('DELETE FROM users WHERE id = ?').run(userId);
+      for (const ws of workspaces) {
+        const remaining = sqlite
+          .prepare('SELECT COUNT(*) as c FROM workspace_memberships WHERE workspace_id = ?')
+          .get(ws.id) as { c: number };
+        if (remaining.c === 0) {
+          sqlite.prepare('DELETE FROM organizations WHERE id = ?').run(ws.id);
+        }
+      }
+    }
+  },
+
+  async createEmailVerificationToken(userId: string, email: string, tokenHash: string, expiresAt: string): Promise<void> {
+    const now = nowIso();
+    const id = newId();
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient
+        .from('email_verification_tokens')
+        .update({ used_at: now })
+        .eq('user_id', userId)
+        .is('used_at', null);
+      await supabaseClient.from('email_verification_tokens').insert({
+        id,
+        user_id: userId,
+        email: email.toLowerCase(),
+        token_hash: tokenHash,
+        expires_at: expiresAt,
+        used_at: null,
+        created_at: now,
+      });
+    } else {
+      sqlite.prepare('UPDATE email_verification_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL').run(now, userId);
+      sqlite
+        .prepare('INSERT INTO email_verification_tokens (id, user_id, email, token_hash, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)')
+        .run(id, userId, email.toLowerCase(), tokenHash, expiresAt, now);
+    }
+  },
+
+  async consumeEmailVerificationToken(tokenHash: string): Promise<{ ok: boolean; userId?: string; reason?: string }> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('email_verification_tokens')
+        .select('*')
+        .eq('token_hash', tokenHash)
+        .maybeSingle();
+      if (!data) return { ok: false, reason: 'Invalid verification token.' };
+      if (data.used_at) return { ok: false, reason: 'Verification token has already been used.' };
+      if (String(data.expires_at) <= now) return { ok: false, reason: 'Verification token has expired.' };
+
+      await supabaseClient.from('email_verification_tokens').update({ used_at: now }).eq('id', data.id);
+      await supabaseClient
+        .from('users')
+        .update({ email_verified: true, email_verified_at: now })
+        .eq('id', data.user_id);
+      return { ok: true, userId: String(data.user_id) };
+    }
+    const row = sqlite
+      .prepare('SELECT * FROM email_verification_tokens WHERE token_hash = ?')
+      .get(tokenHash) as { id: string; user_id: string; expires_at: string; used_at: string | null } | undefined;
+    if (!row) return { ok: false, reason: 'Invalid verification token.' };
+    if (row.used_at) return { ok: false, reason: 'Verification token has already been used.' };
+    if (row.expires_at <= now) return { ok: false, reason: 'Verification token has expired.' };
+
+    sqlite.prepare('UPDATE email_verification_tokens SET used_at = ? WHERE id = ?').run(now, row.id);
+    sqlite.prepare('UPDATE users SET email_verified = 1, email_verified_at = ? WHERE id = ?').run(now, row.user_id);
+    return { ok: true, userId: row.user_id };
+  },
+
+  async createPasswordResetToken(userId: string, email: string, tokenHash: string, expiresAt: string): Promise<void> {
+    const now = nowIso();
+    const id = newId();
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient
+        .from('password_reset_tokens')
+        .update({ used_at: now })
+        .eq('user_id', userId)
+        .is('used_at', null);
+      await supabaseClient.from('password_reset_tokens').insert({
+        id,
+        user_id: userId,
+        email: email.toLowerCase(),
+        token_hash: tokenHash,
+        expires_at: expiresAt,
+        used_at: null,
+        created_at: now,
+      });
+    } else {
+      sqlite.prepare('UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL').run(now, userId);
+      sqlite
+        .prepare('INSERT INTO password_reset_tokens (id, user_id, email, token_hash, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)')
+        .run(id, userId, email.toLowerCase(), tokenHash, expiresAt, now);
+    }
+  },
+
+  async consumePasswordResetToken(tokenHash: string): Promise<{ ok: boolean; userId?: string; reason?: string }> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('password_reset_tokens')
+        .select('*')
+        .eq('token_hash', tokenHash)
+        .maybeSingle();
+      if (!data) return { ok: false, reason: 'Invalid password reset token.' };
+      if (data.used_at) return { ok: false, reason: 'Password reset token has already been used.' };
+      if (String(data.expires_at) <= now) return { ok: false, reason: 'Password reset token has expired.' };
+
+      await supabaseClient.from('password_reset_tokens').update({ used_at: now }).eq('id', data.id);
+      return { ok: true, userId: String(data.user_id) };
+    }
+    const row = sqlite
+      .prepare('SELECT * FROM password_reset_tokens WHERE token_hash = ?')
+      .get(tokenHash) as { id: string; user_id: string; expires_at: string; used_at: string | null } | undefined;
+    if (!row) return { ok: false, reason: 'Invalid password reset token.' };
+    if (row.used_at) return { ok: false, reason: 'Password reset token has already been used.' };
+    if (row.expires_at <= now) return { ok: false, reason: 'Password reset token has expired.' };
+
+    sqlite.prepare('UPDATE password_reset_tokens SET used_at = ? WHERE id = ?').run(now, row.id);
+    return { ok: true, userId: row.user_id };
+  },
+
+  async createOAuthState(input: {
+    stateHash: string;
+    provider: 'google' | 'microsoft';
+    organizationId: string;
+    userId: string;
+    redirectUri: string;
+    expiresAt: string;
+  }): Promise<void> {
+    const id = newId();
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('oauth_states').insert({
+        id,
+        state_hash: input.stateHash,
+        provider: input.provider,
+        organization_id: input.organizationId,
+        user_id: input.userId,
+        redirect_uri: input.redirectUri,
+        expires_at: input.expiresAt,
+        used_at: null,
+        created_at: now,
+      });
+    } else {
+      sqlite
+        .prepare('INSERT INTO oauth_states (id, state_hash, provider, organization_id, user_id, redirect_uri, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)')
+        .run(id, input.stateHash, input.provider, input.organizationId, input.userId, input.redirectUri, input.expiresAt, now);
+    }
+  },
+
+  async consumeOAuthState(
+    stateHash: string,
+    provider: 'google' | 'microsoft'
+  ): Promise<{ organizationId: string; userId: string; redirectUri: string } | null> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('oauth_states')
+        .select('*')
+        .eq('state_hash', stateHash)
+        .eq('provider', provider)
+        .is('used_at', null)
+        .gt('expires_at', now)
+        .maybeSingle();
+      if (!data) return null;
+      await supabaseClient.from('oauth_states').update({ used_at: now }).eq('id', data.id);
+      return {
+        organizationId: String(data.organization_id),
+        userId: String(data.user_id),
+        redirectUri: String(data.redirect_uri),
+      };
+    }
+    const row = sqlite
+      .prepare('SELECT * FROM oauth_states WHERE state_hash = ? AND provider = ? AND used_at IS NULL AND expires_at > ?')
+      .get(stateHash, provider, now) as
+      | { id: string; organization_id: string; user_id: string; redirect_uri: string }
+      | undefined;
+    if (!row) return null;
+    sqlite.prepare('UPDATE oauth_states SET used_at = ? WHERE id = ?').run(now, row.id);
+    return {
+      organizationId: row.organization_id,
+      userId: row.user_id,
+      redirectUri: row.redirect_uri,
+    };
   },
 
   async createSession(userId: string, organizationId: string, tokenHash: string, expiresAt: string): Promise<void> {
@@ -1050,48 +1802,42 @@ export const db = {
     if (supabaseClient && activeDriver === 'supabase') {
       const { data } = await supabaseClient
         .from('user_sessions')
-        .select('expires_at, users(*, organizations(name))')
+        .select('organization_id, expires_at, users(*), organizations(name)')
         .eq('token_hash', tokenHash)
         .gt('expires_at', now)
         .maybeSingle();
       if (!data || !data.users) return null;
       const u = data.users as unknown as Record<string, unknown>;
-      const org = u.organizations as { name?: string } | null;
-      return {
-        id: String(u.id),
-        organization_id: String(u.organization_id),
-        email: String(u.email),
-        full_name: String(u.full_name),
-        role: u.role as User['role'],
-        password_hash: String(u.password_hash),
-        is_active: Boolean(u.is_active),
-        last_login_at: u.last_login_at ? String(u.last_login_at) : null,
-        created_at: String(u.created_at),
-        organization_name: org?.name || 'GLIDE Media',
-      };
+      const org = data.organizations as { name?: string } | null;
+      const sessionOrgId = String(data.organization_id || u.organization_id);
+      const mapped = mapUserRow({ ...u, organization_id: sessionOrgId }, org?.name || 'GLIDE Workspace');
+      if (!mapped.is_active || mapped.status === 'suspended') return null;
+      const member = await this.getWorkspaceMembership(sessionOrgId, mapped.id);
+      if (member) {
+        mapped.workspace_role = member.role;
+        mapped.role = member.role === 'workspace_owner' ? 'owner' : 'member';
+      }
+      return mapped;
     }
     const row = sqlite
       .prepare(
-        `SELECT u.*, o.name as organization_name
+        `SELECT u.*, s.organization_id as session_org_id, o.name as organization_name, m.role as membership_role
          FROM user_sessions s
          JOIN users u ON u.id = s.user_id
          JOIN organizations o ON o.id = s.organization_id
-         WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1`
+         LEFT JOIN workspace_memberships m ON m.workspace_id = s.organization_id AND m.user_id = u.id
+         WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1 AND u.status = 'active'`
       )
-      .get(tokenHash, now) as (Record<string, unknown> & { organization_name: string }) | undefined;
+      .get(tokenHash, now) as
+      | (Record<string, unknown> & { organization_name: string; session_org_id: string; membership_role?: WorkspaceRole })
+      | undefined;
     if (!row) return null;
-    return {
-      id: String(row.id),
-      organization_id: String(row.organization_id),
-      email: String(row.email),
-      full_name: String(row.full_name),
-      role: row.role as User['role'],
-      password_hash: String(row.password_hash),
-      is_active: Boolean(row.is_active),
-      last_login_at: row.last_login_at ? String(row.last_login_at) : null,
-      created_at: String(row.created_at),
-      organization_name: String(row.organization_name),
-    };
+    const mapped = mapUserRow({ ...row, organization_id: row.session_org_id }, String(row.organization_name));
+    if (row.membership_role) {
+      mapped.workspace_role = row.membership_role;
+      mapped.role = row.membership_role === 'workspace_owner' ? 'owner' : 'member';
+    }
+    return mapped;
   },
 
   async deleteSession(tokenHash: string): Promise<void> {
@@ -1451,8 +2197,8 @@ export const db = {
           id, organization_id, lead_id, company_overview, main_services, target_audience, business_positioning,
           website_observations, operational_challenges, bottleneck_hypotheses, opportunities, personalization_angles,
           recommended_framework, recommended_reason, verified_facts,
-          unknown_fields, confidence_score, source_urls, raw_markdown, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          unknown_fields, confidence_score, source_urls, raw_markdown, crawl_provider, content_hash, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(lead_id) DO UPDATE SET
           company_overview = excluded.company_overview,
           main_services = excluded.main_services,
@@ -1470,6 +2216,8 @@ export const db = {
           confidence_score = excluded.confidence_score,
           source_urls = excluded.source_urls,
           raw_markdown = excluded.raw_markdown,
+          crawl_provider = excluded.crawl_provider,
+          content_hash = excluded.content_hash,
           updated_at = excluded.updated_at`
       )
       .run(
@@ -1492,10 +2240,60 @@ export const db = {
         full.confidence_score,
         JSON.stringify(full.source_urls),
         full.raw_markdown,
+        full.crawl_provider || '',
+        full.content_hash || '',
         full.created_at,
         full.updated_at
       );
     return full;
+  },
+
+  async findCachedLeadResearchByWebsite(
+    organizationId: string,
+    targetDomain: string,
+    maxAgeHours = 72
+  ): Promise<LeadResearch | null> {
+    const cleanDomain = targetDomain.toLowerCase().replace(/^www\./, '').trim();
+    if (!cleanDomain) return null;
+    const cutoff = new Date(Date.now() - maxAgeHours * 3600_000).toISOString();
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('lead_research')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .gte('updated_at', cutoff)
+        .order('updated_at', { ascending: false })
+        .limit(50);
+      for (const row of data || []) {
+        const mapped = mapResearchRow(row as Record<string, unknown>);
+        const matchesUrl = mapped.source_urls.some((u) => {
+          try {
+            return new URL(u).hostname.toLowerCase().replace(/^www\./, '') === cleanDomain;
+          } catch {
+            return false;
+          }
+        });
+        if (matchesUrl && mapped.company_overview.trim()) return mapped;
+      }
+      return null;
+    }
+
+    const rows = sqlite
+      .prepare('SELECT * FROM lead_research WHERE organization_id = ? AND updated_at >= ? ORDER BY updated_at DESC LIMIT 50')
+      .all(organizationId, cutoff) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      const mapped = mapResearchRow(r);
+      const matchesUrl = mapped.source_urls.some((u) => {
+        try {
+          return new URL(u).hostname.toLowerCase().replace(/^www\./, '') === cleanDomain;
+        } catch {
+          return false;
+        }
+      });
+      if (matchesUrl && mapped.company_overview.trim()) return mapped;
+    }
+    return null;
   },
 
   // ===== Mailboxes =====
@@ -1530,17 +2328,46 @@ export const db = {
     return row ? mapMailboxRow(row) : null;
   },
 
-  async createMailbox(organizationId: string, input: Omit<Mailbox, 'id' | 'organization_id' | 'sent_today' | 'total_sent' | 'last_reset_date' | 'created_at' | 'updated_at'>): Promise<Mailbox> {
+  async createMailbox(
+    organizationId: string,
+    input: Omit<
+      Mailbox,
+      | 'id'
+      | 'organization_id'
+      | 'sent_today'
+      | 'total_sent'
+      | 'replies_received'
+      | 'last_reset_date'
+      | 'last_sync_at'
+      | 'created_at'
+      | 'updated_at'
+    > & {
+      replies_received?: number;
+      last_sync_at?: string | null;
+    }
+  ): Promise<Mailbox> {
     const now = nowIso();
     const today = now.slice(0, 10);
     const mb: Mailbox = {
       id: newId(),
       organization_id: organizationId,
       ...input,
+      provider: input.provider || inferProviderFromHost(input.smtp_host, input.connection_type),
+      connection_type: input.connection_type || 'smtp_imap',
+      connection_status: input.connection_status || 'connected',
+      smtp_encryption:
+        input.smtp_encryption || (input.smtp_port === 465 ? 'ssl' : input.smtp_port === 587 ? 'starttls' : 'none'),
+      imap_encryption: input.imap_encryption || (input.imap_port === 993 ? 'ssl' : 'starttls'),
+      encrypted_access_token: input.encrypted_access_token || '',
+      encrypted_refresh_token: input.encrypted_refresh_token || '',
+      token_expires_at: input.token_expires_at ?? null,
+      oauth_scopes: input.oauth_scopes || [],
       email: input.email.trim().toLowerCase(),
       sent_today: 0,
       total_sent: 0,
+      replies_received: input.replies_received ?? 0,
       last_reset_date: today,
+      last_sync_at: input.last_sync_at ?? null,
       created_at: now,
       updated_at: now,
     };
@@ -1551,24 +2378,35 @@ export const db = {
     }
     sqlite
       .prepare(
-        `INSERT INTO mailboxes (id, organization_id, email, display_name, smtp_host, smtp_port, smtp_user, smtp_pass_enc, imap_host, imap_port, imap_user, imap_pass_enc, daily_limit, sent_today, total_sent, last_reset_date, is_enabled, health_status, last_checked_at, last_error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO mailboxes (id, organization_id, email, display_name, provider, connection_type, connection_status, smtp_host, smtp_port, smtp_encryption, smtp_user, smtp_pass_enc, imap_host, imap_port, imap_encryption, imap_user, imap_pass_enc, encrypted_access_token, encrypted_refresh_token, token_expires_at, oauth_scopes, daily_limit, sent_today, total_sent, replies_received, last_reset_date, last_sync_at, is_enabled, health_status, last_checked_at, last_error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         mb.id,
         mb.organization_id,
         mb.email,
         mb.display_name,
+        mb.provider,
+        mb.connection_type,
+        mb.connection_status,
         mb.smtp_host,
         mb.smtp_port,
+        mb.smtp_encryption,
         mb.smtp_user,
         mb.smtp_pass_enc,
         mb.imap_host,
         mb.imap_port,
+        mb.imap_encryption,
         mb.imap_user,
         mb.imap_pass_enc,
+        mb.encrypted_access_token,
+        mb.encrypted_refresh_token,
+        mb.token_expires_at,
+        JSON.stringify(mb.oauth_scopes),
         mb.daily_limit,
+        mb.replies_received,
         mb.last_reset_date,
+        mb.last_sync_at,
         mb.is_enabled ? 1 : 0,
         mb.health_status,
         mb.last_checked_at,
@@ -1577,6 +2415,79 @@ export const db = {
         mb.updated_at
       );
     return mb;
+  },
+
+  async upsertOAuthMailbox(
+    organizationId: string,
+    input: {
+      email: string;
+      displayName: string;
+      provider: 'google_oauth' | 'microsoft_oauth';
+      encryptedAccessToken: string;
+      encryptedRefreshToken: string;
+      tokenExpiresAt: string | null;
+      scopes: string[];
+    }
+  ): Promise<Mailbox> {
+    const cleanEmail = input.email.trim().toLowerCase();
+    const existingList = await this.listMailboxes(organizationId);
+    const existing = existingList.find((m) => m.email === cleanEmail);
+    const host = input.provider === 'google_oauth' ? 'gmail.googleapis.com' : 'graph.microsoft.com';
+    const now = nowIso();
+
+    if (existing) {
+      const updated = await this.updateMailbox(organizationId, existing.id, {
+        display_name: input.displayName || existing.display_name,
+        provider: input.provider,
+        connection_type: 'oauth2',
+        connection_status: 'connected',
+        smtp_host: host,
+        smtp_port: 443,
+        smtp_encryption: 'ssl',
+        smtp_user: cleanEmail,
+        imap_host: host,
+        imap_port: 443,
+        imap_encryption: 'ssl',
+        imap_user: cleanEmail,
+        encrypted_access_token: input.encryptedAccessToken,
+        encrypted_refresh_token: input.encryptedRefreshToken || existing.encrypted_refresh_token,
+        token_expires_at: input.tokenExpiresAt,
+        oauth_scopes: input.scopes,
+        is_enabled: true,
+        health_status: 'healthy',
+        last_checked_at: now,
+        last_error: '',
+      });
+      if (!updated) throw new Error('Failed to update OAuth mailbox.');
+      return updated;
+    }
+
+    return this.createMailbox(organizationId, {
+      email: cleanEmail,
+      display_name: input.displayName,
+      provider: input.provider,
+      connection_type: 'oauth2',
+      connection_status: 'connected',
+      smtp_host: host,
+      smtp_port: 443,
+      smtp_encryption: 'ssl',
+      smtp_user: cleanEmail,
+      smtp_pass_enc: '',
+      imap_host: host,
+      imap_port: 443,
+      imap_encryption: 'ssl',
+      imap_user: cleanEmail,
+      imap_pass_enc: '',
+      encrypted_access_token: input.encryptedAccessToken,
+      encrypted_refresh_token: input.encryptedRefreshToken,
+      token_expires_at: input.tokenExpiresAt,
+      oauth_scopes: input.scopes,
+      daily_limit: 25,
+      is_enabled: true,
+      health_status: 'healthy',
+      last_checked_at: now,
+      last_error: '',
+    });
   },
 
   async updateMailbox(organizationId: string, mailboxId: string, patch: Partial<Mailbox>): Promise<Mailbox | null> {
@@ -1599,24 +2510,35 @@ export const db = {
 
     sqlite
       .prepare(
-        `UPDATE mailboxes SET email=?, display_name=?, smtp_host=?, smtp_port=?, smtp_user=?, smtp_pass_enc=?, imap_host=?, imap_port=?, imap_user=?, imap_pass_enc=?, daily_limit=?, sent_today=?, total_sent=?, last_reset_date=?, is_enabled=?, health_status=?, last_checked_at=?, last_error=?, updated_at=?
+        `UPDATE mailboxes SET email=?, display_name=?, provider=?, connection_type=?, connection_status=?, smtp_host=?, smtp_port=?, smtp_encryption=?, smtp_user=?, smtp_pass_enc=?, imap_host=?, imap_port=?, imap_encryption=?, imap_user=?, imap_pass_enc=?, encrypted_access_token=?, encrypted_refresh_token=?, token_expires_at=?, oauth_scopes=?, daily_limit=?, sent_today=?, total_sent=?, replies_received=?, last_reset_date=?, last_sync_at=?, is_enabled=?, health_status=?, last_checked_at=?, last_error=?, updated_at=?
          WHERE organization_id=? AND id=?`
       )
       .run(
         merged.email,
         merged.display_name,
+        merged.provider,
+        merged.connection_type,
+        merged.connection_status,
         merged.smtp_host,
         merged.smtp_port,
+        merged.smtp_encryption,
         merged.smtp_user,
         merged.smtp_pass_enc,
         merged.imap_host,
         merged.imap_port,
+        merged.imap_encryption,
         merged.imap_user,
         merged.imap_pass_enc,
+        merged.encrypted_access_token,
+        merged.encrypted_refresh_token,
+        merged.token_expires_at,
+        JSON.stringify(merged.oauth_scopes || []),
         merged.daily_limit,
         merged.sent_today,
         merged.total_sent,
+        merged.replies_received,
         merged.last_reset_date,
+        merged.last_sync_at,
         merged.is_enabled ? 1 : 0,
         merged.health_status,
         merged.last_checked_at,
@@ -3832,5 +4754,1476 @@ export const db = {
     return sqlite
       .prepare('SELECT * FROM gemini_usage_logs WHERE organization_id = ? ORDER BY created_at DESC LIMIT ?')
       .all(organizationId, limit) as GeminiUsageLog[];
+  },
+
+  // ===== Subscriptions, Support Tickets & Super Admin Governance =====
+  async getSubscription(organizationId: string): Promise<SubscriptionRecord> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('subscriptions')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .maybeSingle();
+      if (data) return data as SubscriptionRecord;
+      const rec: SubscriptionRecord = {
+        id: newId(),
+        organization_id: organizationId,
+        plan_tier: 'byok_preview',
+        status: 'active',
+        monthly_price_cents: 0,
+        lead_limit: 10000,
+        mailbox_limit: 25,
+        daily_email_limit: 1000,
+        created_at: now,
+        updated_at: now,
+      };
+      await supabaseClient.from('subscriptions').insert(rec);
+      return rec;
+    }
+
+    const row = sqlite
+      .prepare('SELECT * FROM subscriptions WHERE organization_id = ?')
+      .get(organizationId) as SubscriptionRecord | undefined;
+    if (row) return row;
+
+    const rec: SubscriptionRecord = {
+      id: newId(),
+      organization_id: organizationId,
+      plan_tier: 'byok_preview',
+      status: 'active',
+      monthly_price_cents: 0,
+      lead_limit: 10000,
+      mailbox_limit: 25,
+      daily_email_limit: 1000,
+      created_at: now,
+      updated_at: now,
+    };
+    sqlite
+      .prepare(
+        `INSERT INTO subscriptions (id, organization_id, plan_tier, status, monthly_price_cents, lead_limit, mailbox_limit, daily_email_limit, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.id,
+        rec.organization_id,
+        rec.plan_tier,
+        rec.status,
+        rec.monthly_price_cents,
+        rec.lead_limit,
+        rec.mailbox_limit,
+        rec.daily_email_limit,
+        rec.created_at,
+        rec.updated_at
+      );
+    return rec;
+  },
+
+  async updateSubscription(
+    organizationId: string,
+    patch: Partial<Pick<SubscriptionRecord, 'plan_tier' | 'status' | 'monthly_price_cents' | 'lead_limit' | 'mailbox_limit' | 'daily_email_limit'>>
+  ): Promise<SubscriptionRecord> {
+    const existing = await this.getSubscription(organizationId);
+    const now = nowIso();
+    const next: SubscriptionRecord = {
+      ...existing,
+      ...patch,
+      updated_at: now,
+    };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data, error } = await supabaseClient
+        .from('subscriptions')
+        .update({
+          plan_tier: next.plan_tier,
+          status: next.status,
+          monthly_price_cents: next.monthly_price_cents,
+          lead_limit: next.lead_limit,
+          mailbox_limit: next.mailbox_limit,
+          daily_email_limit: next.daily_email_limit,
+          updated_at: now,
+        })
+        .eq('organization_id', organizationId)
+        .select('*')
+        .single();
+      if (error) throw new Error(error.message);
+      return data as SubscriptionRecord;
+    }
+
+    sqlite
+      .prepare(
+        `UPDATE subscriptions
+         SET plan_tier=?, status=?, monthly_price_cents=?, lead_limit=?, mailbox_limit=?, daily_email_limit=?, updated_at=?
+         WHERE organization_id=?`
+      )
+      .run(
+        next.plan_tier,
+        next.status,
+        next.monthly_price_cents,
+        next.lead_limit,
+        next.mailbox_limit,
+        next.daily_email_limit,
+        now,
+        organizationId
+      );
+    return next;
+  },
+
+  async createSupportTicket(input: {
+    organization_id?: string | null;
+    user_id?: string | null;
+    name: string;
+    email: string;
+    company?: string;
+    subject?: string;
+    message: string;
+  }): Promise<SupportTicket> {
+    const now = nowIso();
+    const rec: SupportTicket = {
+      id: newId(),
+      organization_id: input.organization_id || null,
+      user_id: input.user_id || null,
+      ticket_code: `GLD-${Date.now().toString(36).toUpperCase()}`,
+      name: input.name.trim(),
+      email: input.email.trim().toLowerCase(),
+      company: (input.company || '').trim(),
+      subject: (input.subject || 'General Inquiry').trim(),
+      message: input.message.trim(),
+      status: 'open',
+      admin_note: '',
+      created_at: now,
+      updated_at: now,
+    };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient.from('support_tickets').insert(rec);
+      if (error) throw new Error(error.message);
+      return rec;
+    }
+
+    sqlite
+      .prepare(
+        `INSERT INTO support_tickets (id, organization_id, user_id, ticket_code, name, email, company, subject, message, status, admin_note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.id,
+        rec.organization_id,
+        rec.user_id,
+        rec.ticket_code,
+        rec.name,
+        rec.email,
+        rec.company,
+        rec.subject,
+        rec.message,
+        rec.status,
+        rec.admin_note,
+        rec.created_at,
+        rec.updated_at
+      );
+    return rec;
+  },
+
+  async listSupportTickets(organizationId?: string): Promise<SupportTicket[]> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      let q = supabaseClient.from('support_tickets').select('*').order('created_at', { ascending: false }).limit(100);
+      if (organizationId) q = q.eq('organization_id', organizationId);
+      const { data } = await q;
+      return (data || []) as SupportTicket[];
+    }
+    if (organizationId) {
+      return sqlite
+        .prepare('SELECT * FROM support_tickets WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100')
+        .all(organizationId) as SupportTicket[];
+    }
+    return sqlite.prepare('SELECT * FROM support_tickets ORDER BY created_at DESC LIMIT 100').all() as SupportTicket[];
+  },
+
+  async updateSupportTicket(
+    id: string,
+    patch: Partial<Pick<SupportTicket, 'status' | 'admin_note'>>
+  ): Promise<SupportTicket | null> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('support_tickets')
+        .update({ ...patch, updated_at: now })
+        .eq('id', id)
+        .select('*')
+        .maybeSingle();
+      return (data as SupportTicket) || null;
+    }
+    const existing = sqlite.prepare('SELECT * FROM support_tickets WHERE id = ?').get(id) as SupportTicket | undefined;
+    if (!existing) return null;
+    const next: SupportTicket = {
+      ...existing,
+      status: patch.status || existing.status,
+      admin_note: patch.admin_note !== undefined ? patch.admin_note : existing.admin_note,
+      updated_at: now,
+    };
+    sqlite
+      .prepare('UPDATE support_tickets SET status = ?, admin_note = ?, updated_at = ? WHERE id = ?')
+      .run(next.status, next.admin_note, now, id);
+    return next;
+  },
+
+  async updateUserAdminStatus(
+    userId: string,
+    patch: { status?: UserAccountStatus; is_active?: boolean }
+  ): Promise<(User & { organization_name: string }) | null> {
+    const existing = await this.findUserById(userId);
+    if (!existing) return null;
+    const nextStatus: UserAccountStatus =
+      patch.status || (patch.is_active === false ? 'suspended' : patch.is_active === true ? 'active' : existing.status);
+    const nextActive = nextStatus === 'active';
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient
+        .from('users')
+        .update({ status: nextStatus, is_active: nextActive })
+        .eq('id', userId);
+      if (error) throw new Error(error.message);
+    } else {
+      sqlite
+        .prepare('UPDATE users SET status = ?, is_active = ? WHERE id = ?')
+        .run(nextStatus, nextActive ? 1 : 0, userId);
+    }
+    if (!nextActive) {
+      await this.revokeUserSessions(userId);
+    }
+    return this.findUserById(userId);
+  },
+
+  async getPlatformAdminOverview(): Promise<{
+    summary: {
+      totalOrganizations: number;
+      totalUsers: number;
+      activeUsers: number;
+      suspendedUsers: number;
+      verifiedUsers: number;
+      totalLeads: number;
+      totalCampaigns: number;
+      activeCampaigns: number;
+      totalMailboxes: number;
+      emailsSentTotal: number;
+      geminiRequests7d: number;
+      geminiErrors7d: number;
+      pendingJobs: number;
+      failedJobs: number;
+      openSupportTickets: number;
+      monthlyRecurringRevenueCents: number;
+    };
+    organizations: Array<{
+      id: string;
+      name: string;
+      slug: string;
+      created_at: string;
+      users_count: number;
+      leads_count: number;
+      campaigns_count: number;
+      mailboxes_count: number;
+      emails_sent: number;
+      plan_tier: string;
+      subscription_status: string;
+      monthly_price_cents: number;
+    }>;
+    users: Array<{
+      id: string;
+      organization_id: string;
+      organization_name: string;
+      email: string;
+      full_name: string;
+      role: string;
+      workspace_role: WorkspaceRole;
+      platform_role: PlatformRole;
+      status: UserAccountStatus;
+      email_verified: boolean;
+      is_active: boolean;
+      last_login_at: string | null;
+      created_at: string;
+    }>;
+    subscriptions: SubscriptionRecord[];
+    supportTickets: SupportTicket[];
+    recentJobs: BackgroundJob[];
+    recentUsageLogs: GeminiUsageLog[];
+    recentAuditLogs: ActivityLog[];
+  }> {
+    const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000).toISOString();
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const [orgsRes, usersRes, leadsRes, campsRes, mbsRes, sentRes, jobsRes, logsRes, subsRes, ticketsRes, actRes] =
+        await Promise.all([
+          supabaseClient.from('organizations').select('*').order('created_at', { ascending: false }),
+          supabaseClient
+            .from('users')
+            .select(
+              'id, organization_id, email, full_name, role, workspace_role, platform_role, status, email_verified, is_active, last_login_at, created_at'
+            )
+            .order('created_at', { ascending: false }),
+          supabaseClient.from('leads').select('id, organization_id'),
+          supabaseClient.from('campaigns').select('id, organization_id, status'),
+          supabaseClient.from('mailboxes').select('id, organization_id'),
+          supabaseClient.from('email_events').select('id, organization_id').eq('event_type', 'sent'),
+          supabaseClient.from('background_jobs').select('*').order('created_at', { ascending: false }).limit(25),
+          supabaseClient
+            .from('gemini_usage_logs')
+            .select('*')
+            .gte('created_at', sevenDaysAgo)
+            .order('created_at', { ascending: false })
+            .limit(1000),
+          supabaseClient.from('subscriptions').select('*'),
+          supabaseClient.from('support_tickets').select('*').order('created_at', { ascending: false }).limit(50),
+          supabaseClient.from('activity_logs').select('*').order('created_at', { ascending: false }).limit(30),
+        ]);
+
+      const orgs = (orgsRes.data || []) as Organization[];
+      const users = (usersRes.data || []).map((r) => mapUserRow(r as Record<string, unknown>));
+      const leads = (leadsRes.data || []) as Array<{ id: string; organization_id: string }>;
+      const camps = (campsRes.data || []) as Array<{ id: string; organization_id: string; status: string }>;
+      const mbs = (mbsRes.data || []) as Array<{ id: string; organization_id: string }>;
+      const sent = (sentRes.data || []) as Array<{ id: string; organization_id: string }>;
+      const jobs = (jobsRes.data || []) as BackgroundJob[];
+      const logs = (logsRes.data || []) as GeminiUsageLog[];
+      const subs = (subsRes.data || []) as SubscriptionRecord[];
+      const tickets = (ticketsRes.data || []) as SupportTicket[];
+      const auditLogs = (actRes.data || []) as ActivityLog[];
+      const orgNameMap = new Map(orgs.map((o) => [o.id, o.name]));
+      const subMap = new Map(subs.map((s) => [s.organization_id, s]));
+
+      return {
+        summary: {
+          totalOrganizations: orgs.length,
+          totalUsers: users.length,
+          activeUsers: users.filter((u) => u.is_active && u.status === 'active').length,
+          suspendedUsers: users.filter((u) => !u.is_active || u.status === 'suspended').length,
+          verifiedUsers: users.filter((u) => u.email_verified).length,
+          totalLeads: leads.length,
+          totalCampaigns: camps.length,
+          activeCampaigns: camps.filter((c) => c.status === 'active').length,
+          totalMailboxes: mbs.length,
+          emailsSentTotal: sent.length,
+          geminiRequests7d: logs.length,
+          geminiErrors7d: logs.filter((l) => l.status !== 'success').length,
+          pendingJobs: jobs.filter((j) => j.status === 'pending' || j.status === 'running').length,
+          failedJobs: jobs.filter((j) => j.status === 'failed').length,
+          openSupportTickets: tickets.filter((t) => t.status !== 'resolved').length,
+          monthlyRecurringRevenueCents: subs
+            .filter((s) => s.status === 'active')
+            .reduce((acc, s) => acc + Number(s.monthly_price_cents || 0), 0),
+        },
+        organizations: orgs.map((o) => {
+          const sub = subMap.get(o.id);
+          return {
+            id: o.id,
+            name: o.name,
+            slug: o.slug,
+            created_at: o.created_at,
+            users_count: users.filter((u) => u.organization_id === o.id).length,
+            leads_count: leads.filter((l) => l.organization_id === o.id).length,
+            campaigns_count: camps.filter((c) => c.organization_id === o.id).length,
+            mailboxes_count: mbs.filter((m) => m.organization_id === o.id).length,
+            emails_sent: sent.filter((s) => s.organization_id === o.id).length,
+            plan_tier: sub?.plan_tier || 'byok_preview',
+            subscription_status: sub?.status || 'active',
+            monthly_price_cents: Number(sub?.monthly_price_cents || 0),
+          };
+        }),
+        users: users.map((u) => ({
+          id: u.id,
+          organization_id: u.organization_id,
+          organization_name: orgNameMap.get(u.organization_id) || 'Workspace',
+          email: u.email,
+          full_name: u.full_name,
+          role: u.role,
+          workspace_role: u.workspace_role,
+          platform_role: u.platform_role,
+          status: u.status,
+          email_verified: u.email_verified,
+          is_active: u.is_active,
+          last_login_at: u.last_login_at,
+          created_at: u.created_at,
+        })),
+        subscriptions: subs,
+        supportTickets: tickets,
+        recentJobs: jobs,
+        recentUsageLogs: logs.slice(0, 30),
+        recentAuditLogs: auditLogs,
+      };
+    }
+
+    const orgs = sqlite.prepare('SELECT * FROM organizations ORDER BY created_at DESC').all() as Organization[];
+    const users = sqlite
+      .prepare(
+        `SELECT u.id, u.organization_id, o.name as organization_name, u.email, u.full_name, u.role, u.workspace_role, u.platform_role, u.status, u.email_verified, u.is_active, u.last_login_at, u.created_at
+         FROM users u
+         JOIN organizations o ON o.id = u.organization_id
+         ORDER BY u.created_at DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    const mappedUsers = users.map((r) => mapUserRow(r));
+    const leadsCountByOrg = sqlite
+      .prepare('SELECT organization_id, COUNT(*) as c FROM leads GROUP BY organization_id')
+      .all() as Array<{ organization_id: string; c: number }>;
+    const campsRows = sqlite
+      .prepare('SELECT organization_id, status FROM campaigns')
+      .all() as Array<{ organization_id: string; status: string }>;
+    const mbCountByOrg = sqlite
+      .prepare('SELECT organization_id, COUNT(*) as c FROM mailboxes GROUP BY organization_id')
+      .all() as Array<{ organization_id: string; c: number }>;
+    const sentCountByOrg = sqlite
+      .prepare("SELECT organization_id, COUNT(*) as c FROM email_events WHERE event_type = 'sent' GROUP BY organization_id")
+      .all() as Array<{ organization_id: string; c: number }>;
+    const recentJobs = sqlite
+      .prepare('SELECT * FROM background_jobs ORDER BY created_at DESC LIMIT 25')
+      .all() as Array<Record<string, unknown>>;
+    const recentUsageLogs = sqlite
+      .prepare('SELECT * FROM gemini_usage_logs WHERE created_at >= ? ORDER BY created_at DESC LIMIT 1000')
+      .all(sevenDaysAgo) as GeminiUsageLog[];
+    const subs = sqlite.prepare('SELECT * FROM subscriptions ORDER BY created_at DESC').all() as SubscriptionRecord[];
+    const tickets = sqlite.prepare('SELECT * FROM support_tickets ORDER BY created_at DESC LIMIT 100').all() as SupportTicket[];
+    const auditLogs = sqlite.prepare('SELECT * FROM activity_logs ORDER BY created_at DESC LIMIT 30').all() as ActivityLog[];
+
+    const leadsMap = new Map(leadsCountByOrg.map((r) => [r.organization_id, Number(r.c)]));
+    const mbMap = new Map(mbCountByOrg.map((r) => [r.organization_id, Number(r.c)]));
+    const sentMap = new Map(sentCountByOrg.map((r) => [r.organization_id, Number(r.c)]));
+    const subMap = new Map(subs.map((s) => [s.organization_id, s]));
+
+    return {
+      summary: {
+        totalOrganizations: orgs.length,
+        totalUsers: mappedUsers.length,
+        activeUsers: mappedUsers.filter((u) => u.is_active && u.status === 'active').length,
+        suspendedUsers: mappedUsers.filter((u) => !u.is_active || u.status === 'suspended').length,
+        verifiedUsers: mappedUsers.filter((u) => u.email_verified).length,
+        totalLeads: leadsCountByOrg.reduce((a, b) => a + Number(b.c), 0),
+        totalCampaigns: campsRows.length,
+        activeCampaigns: campsRows.filter((c) => c.status === 'active').length,
+        totalMailboxes: mbCountByOrg.reduce((a, b) => a + Number(b.c), 0),
+        emailsSentTotal: sentCountByOrg.reduce((a, b) => a + Number(b.c), 0),
+        geminiRequests7d: recentUsageLogs.length,
+        geminiErrors7d: recentUsageLogs.filter((l) => l.status !== 'success').length,
+        pendingJobs: recentJobs.filter((j) => j.status === 'pending' || j.status === 'running').length,
+        failedJobs: recentJobs.filter((j) => j.status === 'failed').length,
+        openSupportTickets: tickets.filter((t) => t.status !== 'resolved').length,
+        monthlyRecurringRevenueCents: subs
+          .filter((s) => s.status === 'active')
+          .reduce((acc, s) => acc + Number(s.monthly_price_cents || 0), 0),
+      },
+      organizations: orgs.map((o) => {
+        const sub = subMap.get(o.id);
+        return {
+          id: o.id,
+          name: o.name,
+          slug: o.slug,
+          created_at: o.created_at,
+          users_count: mappedUsers.filter((u) => u.organization_id === o.id).length,
+          leads_count: leadsMap.get(o.id) || 0,
+          campaigns_count: campsRows.filter((c) => c.organization_id === o.id).length,
+          mailboxes_count: mbMap.get(o.id) || 0,
+          emails_sent: sentMap.get(o.id) || 0,
+          plan_tier: sub?.plan_tier || 'byok_preview',
+          subscription_status: sub?.status || 'active',
+          monthly_price_cents: Number(sub?.monthly_price_cents || 0),
+        };
+      }),
+      users: mappedUsers.map((u) => ({
+        id: u.id,
+        organization_id: u.organization_id,
+        organization_name: u.organization_name || 'Workspace',
+        email: u.email,
+        full_name: u.full_name,
+        role: u.role,
+        workspace_role: u.workspace_role,
+        platform_role: u.platform_role,
+        status: u.status,
+        email_verified: u.email_verified,
+        is_active: u.is_active,
+        last_login_at: u.last_login_at,
+        created_at: u.created_at,
+      })),
+      subscriptions: subs,
+      supportTickets: tickets,
+      recentJobs: recentJobs.map((j) => ({
+        id: String(j.id),
+        organization_id: String(j.organization_id),
+        job_type: j.job_type as BackgroundJob['job_type'],
+        payload: parseJson<Record<string, unknown>>(j.payload, {}),
+        status: j.status as BackgroundJob['status'],
+        attempts: Number(j.attempts || 0),
+        max_attempts: Number(j.max_attempts || 3),
+        run_at: String(j.run_at),
+        locked_at: j.locked_at ? String(j.locked_at) : null,
+        last_error: String(j.last_error || ''),
+        created_at: String(j.created_at),
+        updated_at: String(j.updated_at),
+      })),
+      recentUsageLogs: recentUsageLogs.slice(0, 30),
+      recentAuditLogs: auditLogs,
+    };
+  },
+
+  // ===== Batch 3: Hybrid AI Engine, Atomic Credits & Usage Ledger =====
+  async getPlatformAiConfig(): Promise<PlatformAiConfig> {
+    const defaultCosts: Record<AiOperationType, number> = {
+      quick_email: 1,
+      three_variations: 2,
+      followup_sequence: 2,
+      deep_research: 3,
+      reply_analysis: 1,
+      knowledge_embedding: 1,
+      optimizer: 1,
+      assistant: 1,
+    };
+
+    const mapConfig = (r: Record<string, unknown>): PlatformAiConfig => ({
+      id: 'default',
+      managed_ai_enabled: r.managed_ai_enabled === undefined ? true : Boolean(r.managed_ai_enabled),
+      default_model: String(r.default_model || 'gemini-4-hydrogen'),
+      default_monthly_credits: Number(r.default_monthly_credits ?? 150),
+      default_daily_credit_limit: Number(r.default_daily_credit_limit ?? 50),
+      global_daily_usd_cap_cents: Number(r.global_daily_usd_cap_cents ?? 300),
+      global_monthly_usd_cap_cents: Number(r.global_monthly_usd_cap_cents ?? 1500),
+      max_output_tokens: Number(r.max_output_tokens ?? 2048),
+      max_input_chars: Number(r.max_input_chars ?? 32000),
+      request_timeout_ms: Number(r.request_timeout_ms ?? 28000),
+      max_retries: Number(r.max_retries ?? 2),
+      credit_costs: { ...defaultCosts, ...parseJson<Partial<Record<AiOperationType, number>>>(r.credit_costs, {}) },
+      updated_at: String(r.updated_at || nowIso()),
+    });
+
+    const initialSeed: PlatformAiConfig = {
+      id: 'default',
+      managed_ai_enabled: (process.env.MANAGED_AI_ENABLED || 'true').trim().toLowerCase() !== 'false',
+      default_model: 'gemini-4-hydrogen',
+      default_monthly_credits: Math.max(0, Number(process.env.MANAGED_AI_MONTHLY_CREDITS || 150)),
+      default_daily_credit_limit: Math.max(1, Number(process.env.MANAGED_AI_DAILY_CREDIT_LIMIT || 50)),
+      global_daily_usd_cap_cents: Math.max(50, Math.round(Number(process.env.MANAGED_AI_DAILY_USD_CAP || 3) * 100)),
+      global_monthly_usd_cap_cents: Math.max(100, Math.round(Number(process.env.MANAGED_AI_MONTHLY_USD_CAP || 15) * 100)),
+      max_output_tokens: Math.max(256, Number(process.env.AI_MAX_OUTPUT_TOKENS || 2048)),
+      max_input_chars: Math.max(4000, Number(process.env.AI_MAX_INPUT_CHARS || 32000)),
+      request_timeout_ms: Math.max(5000, Number(process.env.AI_REQUEST_TIMEOUT_MS || 28000)),
+      max_retries: 2,
+      credit_costs: defaultCosts,
+      updated_at: nowIso(),
+    };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient.from('platform_ai_config').select('*').eq('id', 'default').maybeSingle();
+      if (data) return mapConfig(data as Record<string, unknown>);
+      await supabaseClient.from('platform_ai_config').upsert(initialSeed);
+      return initialSeed;
+    }
+
+    const row = sqlite.prepare('SELECT * FROM platform_ai_config WHERE id = ?').get('default') as Record<string, unknown> | undefined;
+    if (row) return mapConfig(row);
+
+    sqlite
+      .prepare(
+        `INSERT INTO platform_ai_config (id, managed_ai_enabled, default_model, default_monthly_credits, default_daily_credit_limit, global_daily_usd_cap_cents, global_monthly_usd_cap_cents, max_output_tokens, max_input_chars, request_timeout_ms, max_retries, credit_costs, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        'default',
+        initialSeed.managed_ai_enabled ? 1 : 0,
+        initialSeed.default_model,
+        initialSeed.default_monthly_credits,
+        initialSeed.default_daily_credit_limit,
+        initialSeed.global_daily_usd_cap_cents,
+        initialSeed.global_monthly_usd_cap_cents,
+        initialSeed.max_output_tokens,
+        initialSeed.max_input_chars,
+        initialSeed.request_timeout_ms,
+        initialSeed.max_retries,
+        JSON.stringify(initialSeed.credit_costs),
+        initialSeed.updated_at
+      );
+    return initialSeed;
+  },
+
+  async updatePlatformAiConfig(patch: Partial<Omit<PlatformAiConfig, 'id' | 'updated_at'>>): Promise<PlatformAiConfig> {
+    const current = await this.getPlatformAiConfig();
+    const next: PlatformAiConfig = {
+      ...current,
+      ...patch,
+      credit_costs: patch.credit_costs ? { ...current.credit_costs, ...patch.credit_costs } : current.credit_costs,
+      updated_at: nowIso(),
+    };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient.from('platform_ai_config').upsert(next);
+      if (error) throw new Error(error.message);
+      return next;
+    }
+
+    sqlite
+      .prepare(
+        `UPDATE platform_ai_config
+         SET managed_ai_enabled=?, default_model=?, default_monthly_credits=?, default_daily_credit_limit=?, global_daily_usd_cap_cents=?, global_monthly_usd_cap_cents=?, max_output_tokens=?, max_input_chars=?, request_timeout_ms=?, max_retries=?, credit_costs=?, updated_at=?
+         WHERE id='default'`
+      )
+      .run(
+        next.managed_ai_enabled ? 1 : 0,
+        next.default_model,
+        next.default_monthly_credits,
+        next.default_daily_credit_limit,
+        next.global_daily_usd_cap_cents,
+        next.global_monthly_usd_cap_cents,
+        next.max_output_tokens,
+        next.max_input_chars,
+        next.request_timeout_ms,
+        next.max_retries,
+        JSON.stringify(next.credit_costs),
+        next.updated_at
+      );
+    return next;
+  },
+
+  async getWorkspaceAiSettings(organizationId: string): Promise<WorkspaceAiSettings> {
+    const mapRow = (r: Record<string, unknown>): WorkspaceAiSettings => ({
+      id: String(r.id),
+      organization_id: String(r.organization_id),
+      ai_mode: r.ai_mode === 'byok' ? 'byok' : 'managed',
+      preferred_model: String(r.preferred_model || 'gemini-4-hydrogen'),
+      monthly_credit_limit: Number(r.monthly_credit_limit ?? 150),
+      daily_credit_limit: Number(r.daily_credit_limit ?? 50),
+      monthly_usd_cap_cents: Number(r.monthly_usd_cap_cents ?? 1500),
+      daily_usd_cap_cents: Number(r.daily_usd_cap_cents ?? 300),
+      ai_restricted: Boolean(r.ai_restricted),
+      restriction_reason: String(r.restriction_reason || ''),
+      updated_at: String(r.updated_at || nowIso()),
+    });
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('workspace_ai_settings')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .maybeSingle();
+      if (data) return mapRow(data as Record<string, unknown>);
+    } else {
+      const row = sqlite
+        .prepare('SELECT * FROM workspace_ai_settings WHERE organization_id = ?')
+        .get(organizationId) as Record<string, unknown> | undefined;
+      if (row) return mapRow(row);
+    }
+
+    // Provision defaults: if workspace already has enabled BYOK keys, preserve 'byok', else 'managed' (if enabled)
+    const [platformCfg, keys] = await Promise.all([this.getPlatformAiConfig(), this.listGeminiKeys(organizationId)]);
+    const hasOwnKeys = keys.some((k) => k.is_enabled);
+    const defaultMode: AiUsageMode = hasOwnKeys || !platformCfg.managed_ai_enabled ? 'byok' : 'managed';
+
+    const rec: WorkspaceAiSettings = {
+      id: newId(),
+      organization_id: organizationId,
+      ai_mode: defaultMode,
+      preferred_model: platformCfg.default_model,
+      monthly_credit_limit: platformCfg.default_monthly_credits,
+      daily_credit_limit: platformCfg.default_daily_credit_limit,
+      monthly_usd_cap_cents: platformCfg.global_monthly_usd_cap_cents,
+      daily_usd_cap_cents: platformCfg.global_daily_usd_cap_cents,
+      ai_restricted: false,
+      restriction_reason: '',
+      updated_at: nowIso(),
+    };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('workspace_ai_settings').upsert(rec, { onConflict: 'organization_id' });
+      return rec;
+    }
+
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO workspace_ai_settings
+         (id, organization_id, ai_mode, preferred_model, monthly_credit_limit, daily_credit_limit, monthly_usd_cap_cents, daily_usd_cap_cents, ai_restricted, restriction_reason, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?)`
+      )
+      .run(
+        rec.id,
+        rec.organization_id,
+        rec.ai_mode,
+        rec.preferred_model,
+        rec.monthly_credit_limit,
+        rec.daily_credit_limit,
+        rec.monthly_usd_cap_cents,
+        rec.daily_usd_cap_cents,
+        rec.updated_at
+      );
+    const created = sqlite
+      .prepare('SELECT * FROM workspace_ai_settings WHERE organization_id = ?')
+      .get(organizationId) as Record<string, unknown> | undefined;
+    return created ? mapRow(created) : rec;
+  },
+
+  async updateWorkspaceAiSettings(
+    organizationId: string,
+    patch: Partial<
+      Pick<
+        WorkspaceAiSettings,
+        | 'ai_mode'
+        | 'preferred_model'
+        | 'monthly_credit_limit'
+        | 'daily_credit_limit'
+        | 'monthly_usd_cap_cents'
+        | 'daily_usd_cap_cents'
+        | 'ai_restricted'
+        | 'restriction_reason'
+      >
+    >
+  ): Promise<WorkspaceAiSettings> {
+    const current = await this.getWorkspaceAiSettings(organizationId);
+    const next: WorkspaceAiSettings = {
+      ...current,
+      ...patch,
+      updated_at: nowIso(),
+    };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient
+        .from('workspace_ai_settings')
+        .update({
+          ai_mode: next.ai_mode,
+          preferred_model: next.preferred_model,
+          monthly_credit_limit: next.monthly_credit_limit,
+          daily_credit_limit: next.daily_credit_limit,
+          monthly_usd_cap_cents: next.monthly_usd_cap_cents,
+          daily_usd_cap_cents: next.daily_usd_cap_cents,
+          ai_restricted: next.ai_restricted,
+          restriction_reason: next.restriction_reason,
+          updated_at: next.updated_at,
+        })
+        .eq('organization_id', organizationId);
+      if (error) throw new Error(error.message);
+      return next;
+    }
+
+    sqlite
+      .prepare(
+        `UPDATE workspace_ai_settings
+         SET ai_mode=?, preferred_model=?, monthly_credit_limit=?, daily_credit_limit=?, monthly_usd_cap_cents=?, daily_usd_cap_cents=?, ai_restricted=?, restriction_reason=?, updated_at=?
+         WHERE organization_id=?`
+      )
+      .run(
+        next.ai_mode,
+        next.preferred_model,
+        next.monthly_credit_limit,
+        next.daily_credit_limit,
+        next.monthly_usd_cap_cents,
+        next.daily_usd_cap_cents,
+        next.ai_restricted ? 1 : 0,
+        next.restriction_reason,
+        next.updated_at,
+        organizationId
+      );
+    return next;
+  },
+
+  async getOrCreateCreditBalance(organizationId: string, periodMonth?: string): Promise<WorkspaceCreditBalance> {
+    const period = periodMonth || nowIso().slice(0, 7);
+    const mapBal = (r: Record<string, unknown>): WorkspaceCreditBalance => {
+      const allocated = Number(r.allocated_credits ?? 0);
+      const bonus = Number(r.bonus_credits ?? 0);
+      const used = Number(r.used_credits ?? 0);
+      const refunded = Number(r.refunded_credits ?? 0);
+      return {
+        id: String(r.id),
+        organization_id: String(r.organization_id),
+        period_month: String(r.period_month),
+        allocated_credits: allocated,
+        bonus_credits: bonus,
+        used_credits: used,
+        refunded_credits: refunded,
+        remaining_credits: Math.max(0, allocated + bonus - used),
+        updated_at: String(r.updated_at || nowIso()),
+      };
+    };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('workspace_credit_balances')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .eq('period_month', period)
+        .maybeSingle();
+      if (data) return mapBal(data as Record<string, unknown>);
+
+      const ws = await this.getWorkspaceAiSettings(organizationId);
+      const rec = {
+        id: newId(),
+        organization_id: organizationId,
+        period_month: period,
+        allocated_credits: ws.monthly_credit_limit,
+        bonus_credits: 0,
+        used_credits: 0,
+        refunded_credits: 0,
+        updated_at: nowIso(),
+      };
+      await supabaseClient.from('workspace_credit_balances').upsert(rec, { onConflict: 'organization_id,period_month' });
+      return { ...rec, remaining_credits: rec.allocated_credits };
+    }
+
+    const row = sqlite
+      .prepare('SELECT * FROM workspace_credit_balances WHERE organization_id = ? AND period_month = ?')
+      .get(organizationId, period) as Record<string, unknown> | undefined;
+    if (row) return mapBal(row);
+
+    const ws = await this.getWorkspaceAiSettings(organizationId);
+    const now = nowIso();
+    const id = newId();
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO workspace_credit_balances
+         (id, organization_id, period_month, allocated_credits, bonus_credits, used_credits, refunded_credits, updated_at)
+         VALUES (?, ?, ?, ?, 0, 0, 0, ?)`
+      )
+      .run(id, organizationId, period, ws.monthly_credit_limit, now);
+    const created = sqlite
+      .prepare('SELECT * FROM workspace_credit_balances WHERE organization_id = ? AND period_month = ?')
+      .get(organizationId, period) as Record<string, unknown>;
+    return mapBal(created);
+  },
+
+  async adjustWorkspaceCreditBalance(
+    organizationId: string,
+    input: {
+      allocated_credits?: number;
+      bonus_credits?: number;
+      used_credits?: number;
+      reason?: string;
+      userId?: string | null;
+    }
+  ): Promise<WorkspaceCreditBalance> {
+    const current = await this.getOrCreateCreditBalance(organizationId);
+    const nextAllocated = input.allocated_credits !== undefined ? Math.max(0, Math.floor(input.allocated_credits)) : current.allocated_credits;
+    const nextBonus = input.bonus_credits !== undefined ? Math.max(0, Math.floor(input.bonus_credits)) : current.bonus_credits;
+    const nextUsed = input.used_credits !== undefined ? Math.max(0, Math.floor(input.used_credits)) : current.used_credits;
+    const delta = nextAllocated + nextBonus - nextUsed - current.remaining_credits;
+    const nextRemaining = Math.max(0, nextAllocated + nextBonus - nextUsed);
+    const now = nowIso();
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient
+        .from('workspace_credit_balances')
+        .update({
+          allocated_credits: nextAllocated,
+          bonus_credits: nextBonus,
+          used_credits: nextUsed,
+          updated_at: now,
+        })
+        .eq('organization_id', organizationId)
+        .eq('period_month', current.period_month);
+      if (error) throw new Error(error.message);
+
+      if (delta !== 0) {
+        await supabaseClient.from('credit_transactions').insert({
+          id: newId(),
+          organization_id: organizationId,
+          user_id: input.userId || null,
+          period_month: current.period_month,
+          tx_type: 'adjustment',
+          credits_delta: delta,
+          balance_after: nextRemaining,
+          operation: 'admin_adjustment',
+          reference_id: '',
+          reason: input.reason || 'Super Admin credit adjustment',
+          created_at: now,
+        });
+      }
+      return this.getOrCreateCreditBalance(organizationId, current.period_month);
+    }
+
+    const tx = sqlite.transaction(() => {
+      sqlite
+        .prepare(
+          `UPDATE workspace_credit_balances
+           SET allocated_credits = ?, bonus_credits = ?, used_credits = ?, updated_at = ?
+           WHERE organization_id = ? AND period_month = ?`
+        )
+        .run(nextAllocated, nextBonus, nextUsed, now, organizationId, current.period_month);
+
+      if (delta !== 0) {
+        sqlite
+          .prepare(
+            `INSERT INTO credit_transactions (id, organization_id, user_id, period_month, tx_type, credits_delta, balance_after, operation, reference_id, reason, created_at)
+             VALUES (?, ?, ?, ?, 'adjustment', ?, ?, 'admin_adjustment', '', ?, ?)`
+          )
+          .run(
+            newId(),
+            organizationId,
+            input.userId || null,
+            current.period_month,
+            delta,
+            nextRemaining,
+            input.reason || 'Super Admin credit adjustment',
+            now
+          );
+      }
+    });
+    tx();
+    return this.getOrCreateCreditBalance(organizationId, current.period_month);
+  },
+
+  async reserveManagedAiCredits(input: {
+    organizationId: string;
+    userId?: string | null;
+    operation: string;
+    creditsRequired: number;
+  }): Promise<{
+    transactionId: string;
+    periodMonth: string;
+    creditsReserved: number;
+    balanceAfter: number;
+    usedCredits: number;
+    totalLimitCredits: number;
+  }> {
+    const creditsRequired = Math.max(1, Math.floor(input.creditsRequired));
+    const platformCfg = await this.getPlatformAiConfig();
+    if (!platformCfg.managed_ai_enabled) {
+      const err = new Error('GLIDE Managed AI is currently disabled by platform administration.');
+      (err as Error & { statusCode?: number }).statusCode = 403;
+      throw err;
+    }
+
+    const ws = await this.getWorkspaceAiSettings(input.organizationId);
+    if (ws.ai_restricted) {
+      const err = new Error(ws.restriction_reason || 'AI access is restricted for this workspace.');
+      (err as Error & { statusCode?: number }).statusCode = 403;
+      throw err;
+    }
+
+    const periodMonth = nowIso().slice(0, 7);
+    const todayPrefix = nowIso().slice(0, 10);
+    await this.getOrCreateCreditBalance(input.organizationId, periodMonth);
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const todayIso = `${todayPrefix}T00:00:00.000Z`;
+      const monthIso = `${periodMonth}-01T00:00:00.000Z`;
+      const [bal, txTodayRes, wsCostRes, globalCostRes] = await Promise.all([
+        this.getOrCreateCreditBalance(input.organizationId, periodMonth),
+        supabaseClient
+          .from('credit_transactions')
+          .select('tx_type, credits_delta')
+          .eq('organization_id', input.organizationId)
+          .gte('created_at', todayIso),
+        supabaseClient
+          .from('ai_usage_ledger')
+          .select('estimated_cost_cents, created_at')
+          .eq('organization_id', input.organizationId)
+          .eq('ai_mode', 'managed')
+          .gte('created_at', monthIso),
+        supabaseClient
+          .from('ai_usage_ledger')
+          .select('estimated_cost_cents, created_at')
+          .eq('ai_mode', 'managed')
+          .gte('created_at', monthIso),
+      ]);
+
+      const dailyNetCredits = (txTodayRes.data || []).reduce((acc, row) => {
+        const d = Number((row as { credits_delta: number }).credits_delta || 0);
+        const t = String((row as { tx_type: string }).tx_type);
+        if (t === 'deduction') return acc + Math.abs(d);
+        if (t === 'refund') return acc - Math.abs(d);
+        return acc;
+      }, 0);
+
+      if (dailyNetCredits + creditsRequired > ws.daily_credit_limit) {
+        const err = new Error(`Daily Managed AI credit limit (${ws.daily_credit_limit}) reached. Try again tomorrow or switch to BYOK.`);
+        (err as Error & { statusCode?: number }).statusCode = 429;
+        throw err;
+      }
+      if (bal.used_credits + creditsRequired > ws.monthly_credit_limit + bal.bonus_credits) {
+        const err = new Error(`Monthly Managed AI credit limit (${ws.monthly_credit_limit}) reached. Upgrade plan or switch to BYOK.`);
+        (err as Error & { statusCode?: number }).statusCode = 402;
+        throw err;
+      }
+      if (bal.remaining_credits < creditsRequired) {
+        const err = new Error(`Insufficient Managed AI credits (${bal.remaining_credits} remaining, ${creditsRequired} required).`);
+        (err as Error & { statusCode?: number }).statusCode = 402;
+        throw err;
+      }
+
+      const wsMonthCost = (wsCostRes.data || []).reduce((a, r) => a + Number((r as { estimated_cost_cents: number }).estimated_cost_cents || 0), 0);
+      const wsTodayCost = (wsCostRes.data || [])
+        .filter((r) => String((r as { created_at: string }).created_at).startsWith(todayPrefix))
+        .reduce((a, r) => a + Number((r as { estimated_cost_cents: number }).estimated_cost_cents || 0), 0);
+      if (wsTodayCost >= ws.daily_usd_cap_cents || wsMonthCost >= ws.monthly_usd_cap_cents) {
+        const err = new Error('Workspace Managed AI spending cap reached for this period.');
+        (err as Error & { statusCode?: number }).statusCode = 402;
+        throw err;
+      }
+
+      const globalMonthCost = (globalCostRes.data || []).reduce((a, r) => a + Number((r as { estimated_cost_cents: number }).estimated_cost_cents || 0), 0);
+      const globalTodayCost = (globalCostRes.data || [])
+        .filter((r) => String((r as { created_at: string }).created_at).startsWith(todayPrefix))
+        .reduce((a, r) => a + Number((r as { estimated_cost_cents: number }).estimated_cost_cents || 0), 0);
+      if (globalTodayCost >= platformCfg.global_daily_usd_cap_cents || globalMonthCost >= platformCfg.global_monthly_usd_cap_cents) {
+        const err = new Error('Platform Managed AI spending cap reached temporarily. Switch to BYOK or try later.');
+        (err as Error & { statusCode?: number }).statusCode = 429;
+        throw err;
+      }
+
+      const now = nowIso();
+      const txId = newId();
+      const nextUsed = bal.used_credits + creditsRequired;
+      const balanceAfter = Math.max(0, bal.allocated_credits + bal.bonus_credits - nextUsed);
+
+      const { data: updatedRows, error: updErr } = await supabaseClient
+        .from('workspace_credit_balances')
+        .update({ used_credits: nextUsed, updated_at: now })
+        .eq('organization_id', input.organizationId)
+        .eq('period_month', periodMonth)
+        .eq('used_credits', bal.used_credits)
+        .select('id');
+      if (updErr || !updatedRows || updatedRows.length === 0) {
+        const err = new Error('Concurrent credit balance update detected; please retry.');
+        (err as Error & { statusCode?: number }).statusCode = 409;
+        throw err;
+      }
+
+      await supabaseClient.from('credit_transactions').insert({
+        id: txId,
+        organization_id: input.organizationId,
+        user_id: input.userId || null,
+        period_month: periodMonth,
+        tx_type: 'deduction',
+        credits_delta: -creditsRequired,
+        balance_after: balanceAfter,
+        operation: input.operation,
+        reference_id: '',
+        reason: `Managed AI: ${input.operation}`,
+        created_at: now,
+      });
+
+      return {
+        transactionId: txId,
+        periodMonth,
+        creditsReserved: creditsRequired,
+        balanceAfter,
+        usedCredits: nextUsed,
+        totalLimitCredits: bal.allocated_credits + bal.bonus_credits,
+      };
+    }
+
+    const atomicReserve = sqlite.transaction(() => {
+      const balRow = sqlite
+        .prepare('SELECT * FROM workspace_credit_balances WHERE organization_id = ? AND period_month = ?')
+        .get(input.organizationId, periodMonth) as {
+          allocated_credits: number;
+          bonus_credits: number;
+          used_credits: number;
+        };
+
+      const totalAvailablePool = Number(balRow.allocated_credits) + Number(balRow.bonus_credits);
+      const currentUsed = Number(balRow.used_credits);
+      const remaining = Math.max(0, totalAvailablePool - currentUsed);
+
+      const dailyRow = sqlite
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN tx_type = 'deduction' THEN ABS(credits_delta) WHEN tx_type = 'refund' THEN -ABS(credits_delta) ELSE 0 END), 0) as net_today
+           FROM credit_transactions
+           WHERE organization_id = ? AND created_at LIKE ?`
+        )
+        .get(input.organizationId, `${todayPrefix}%`) as { net_today: number };
+
+      const dailyNetCredits = Math.max(0, Number(dailyRow?.net_today || 0));
+      if (dailyNetCredits + creditsRequired > ws.daily_credit_limit) {
+        const err = new Error(
+          `Daily Managed AI credit limit (${ws.daily_credit_limit}) reached (${dailyNetCredits} used today). Try again tomorrow or switch to BYOK.`
+        );
+        (err as Error & { statusCode?: number }).statusCode = 429;
+        throw err;
+      }
+
+      if (currentUsed + creditsRequired > ws.monthly_credit_limit + Number(balRow.bonus_credits)) {
+        const err = new Error(
+          `Monthly Managed AI credit limit (${ws.monthly_credit_limit}) reached. Upgrade your plan or switch to BYOK.`
+        );
+        (err as Error & { statusCode?: number }).statusCode = 402;
+        throw err;
+      }
+
+      const wsCostRow = sqlite
+        .prepare(
+          `SELECT
+             COALESCE(SUM(estimated_cost_cents), 0) as month_cost,
+             COALESCE(SUM(CASE WHEN created_at LIKE ? THEN estimated_cost_cents ELSE 0 END), 0) as day_cost
+           FROM ai_usage_ledger
+           WHERE organization_id = ? AND ai_mode = 'managed' AND created_at LIKE ?`
+        )
+        .get(`${todayPrefix}%`, input.organizationId, `${periodMonth}%`) as { month_cost: number; day_cost: number };
+
+      if (Number(wsCostRow?.day_cost || 0) >= ws.daily_usd_cap_cents || Number(wsCostRow?.month_cost || 0) >= ws.monthly_usd_cap_cents) {
+        const err = new Error('Workspace Managed AI spending cap reached for this billing period.');
+        (err as Error & { statusCode?: number }).statusCode = 402;
+        throw err;
+      }
+
+      const globalCostRow = sqlite
+        .prepare(
+          `SELECT
+             COALESCE(SUM(estimated_cost_cents), 0) as month_cost,
+             COALESCE(SUM(CASE WHEN created_at LIKE ? THEN estimated_cost_cents ELSE 0 END), 0) as day_cost
+           FROM ai_usage_ledger
+           WHERE ai_mode = 'managed' AND created_at LIKE ?`
+        )
+        .get(`${todayPrefix}%`, `${periodMonth}%`) as { month_cost: number; day_cost: number };
+
+      if (
+        Number(globalCostRow?.day_cost || 0) >= platformCfg.global_daily_usd_cap_cents ||
+        Number(globalCostRow?.month_cost || 0) >= platformCfg.global_monthly_usd_cap_cents
+      ) {
+        const err = new Error('Platform Managed AI spending cap reached temporarily. Switch to BYOK or try later.');
+        (err as Error & { statusCode?: number }).statusCode = 429;
+        throw err;
+      }
+
+      const now = nowIso();
+      const upd = sqlite
+        .prepare(
+          `UPDATE workspace_credit_balances
+           SET used_credits = used_credits + ?, updated_at = ?
+           WHERE organization_id = ? AND period_month = ? AND (allocated_credits + bonus_credits - used_credits) >= ?`
+        )
+        .run(creditsRequired, now, input.organizationId, periodMonth, creditsRequired);
+
+      if (upd.changes === 0) {
+        const err = new Error(
+          `Insufficient Managed AI credits (${remaining} remaining, ${creditsRequired} required). Add credits or switch to BYOK.`
+        );
+        (err as Error & { statusCode?: number }).statusCode = 402;
+        throw err;
+      }
+
+      const txId = newId();
+      const nextUsed = currentUsed + creditsRequired;
+      const balanceAfter = Math.max(0, totalAvailablePool - nextUsed);
+
+      sqlite
+        .prepare(
+          `INSERT INTO credit_transactions (id, organization_id, user_id, period_month, tx_type, credits_delta, balance_after, operation, reference_id, reason, created_at)
+           VALUES (?, ?, ?, ?, 'deduction', ?, ?, ?, '', ?, ?)`
+        )
+        .run(
+          txId,
+          input.organizationId,
+          input.userId || null,
+          periodMonth,
+          -creditsRequired,
+          balanceAfter,
+          input.operation,
+          `Managed AI: ${input.operation}`,
+          now
+        );
+
+      return {
+        transactionId: txId,
+        periodMonth,
+        creditsReserved: creditsRequired,
+        balanceAfter,
+        usedCredits: nextUsed,
+        totalLimitCredits: totalAvailablePool,
+      };
+    });
+
+    return atomicReserve();
+  },
+
+  async refundManagedAiCredits(input: {
+    organizationId: string;
+    userId?: string | null;
+    periodMonth: string;
+    operation: string;
+    creditsToRefund: number;
+    referenceTxId: string;
+    reason: string;
+  }): Promise<{ balanceAfter: number }> {
+    const credits = Math.max(1, Math.floor(input.creditsToRefund));
+    const now = nowIso();
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const bal = await this.getOrCreateCreditBalance(input.organizationId, input.periodMonth);
+      const nextUsed = Math.max(0, bal.used_credits - credits);
+      const nextRefunded = bal.refunded_credits + credits;
+      const balanceAfter = Math.max(0, bal.allocated_credits + bal.bonus_credits - nextUsed);
+      await supabaseClient
+        .from('workspace_credit_balances')
+        .update({ used_credits: nextUsed, refunded_credits: nextRefunded, updated_at: now })
+        .eq('organization_id', input.organizationId)
+        .eq('period_month', input.periodMonth);
+
+      await supabaseClient.from('credit_transactions').insert({
+        id: newId(),
+        organization_id: input.organizationId,
+        user_id: input.userId || null,
+        period_month: input.periodMonth,
+        tx_type: 'refund',
+        credits_delta: credits,
+        balance_after: balanceAfter,
+        operation: input.operation,
+        reference_id: input.referenceTxId,
+        reason: input.reason.slice(0, 300),
+        created_at: now,
+      });
+      return { balanceAfter };
+    }
+
+    const tx = sqlite.transaction(() => {
+      sqlite
+        .prepare(
+          `UPDATE workspace_credit_balances
+           SET used_credits = MAX(0, used_credits - ?),
+               refunded_credits = refunded_credits + ?,
+               updated_at = ?
+           WHERE organization_id = ? AND period_month = ?`
+        )
+        .run(credits, credits, now, input.organizationId, input.periodMonth);
+
+      const bal = sqlite
+        .prepare('SELECT allocated_credits, bonus_credits, used_credits FROM workspace_credit_balances WHERE organization_id = ? AND period_month = ?')
+        .get(input.organizationId, input.periodMonth) as { allocated_credits: number; bonus_credits: number; used_credits: number } | undefined;
+
+      const balanceAfter = bal ? Math.max(0, Number(bal.allocated_credits) + Number(bal.bonus_credits) - Number(bal.used_credits)) : 0;
+
+      sqlite
+        .prepare(
+          `INSERT INTO credit_transactions (id, organization_id, user_id, period_month, tx_type, credits_delta, balance_after, operation, reference_id, reason, created_at)
+           VALUES (?, ?, ?, ?, 'refund', ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          newId(),
+          input.organizationId,
+          input.userId || null,
+          input.periodMonth,
+          credits,
+          balanceAfter,
+          input.operation,
+          input.referenceTxId,
+          input.reason.slice(0, 300),
+          now
+        );
+      return { balanceAfter };
+    });
+
+    return tx();
+  },
+
+  async logAiUsageLedger(entry: Omit<AiUsageLedgerRecord, 'id' | 'created_at'>): Promise<AiUsageLedgerRecord> {
+    const rec: AiUsageLedgerRecord = {
+      id: newId(),
+      ...entry,
+      error_message: (entry.error_message || '').slice(0, 500),
+      created_at: nowIso(),
+    };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('ai_usage_ledger').insert(rec);
+      return rec;
+    }
+
+    sqlite
+      .prepare(
+        `INSERT INTO ai_usage_ledger
+         (id, organization_id, user_id, ai_provider, ai_mode, agent_slug, model, operation, input_tokens, output_tokens, total_tokens, credits_consumed, estimated_cost_cents, status, error_message, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.id,
+        rec.organization_id,
+        rec.user_id,
+        rec.ai_provider,
+        rec.ai_mode,
+        rec.agent_slug,
+        rec.model,
+        rec.operation,
+        rec.input_tokens,
+        rec.output_tokens,
+        rec.total_tokens,
+        rec.credits_consumed,
+        rec.estimated_cost_cents,
+        rec.status,
+        rec.error_message,
+        rec.created_at
+      );
+    return rec;
+  },
+
+  async listCreditTransactions(organizationId: string, limit = 30): Promise<CreditTransaction[]> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('credit_transactions')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      return (data || []) as CreditTransaction[];
+    }
+    return sqlite
+      .prepare('SELECT * FROM credit_transactions WHERE organization_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(organizationId, limit) as CreditTransaction[];
+  },
+
+  async listAiUsageLedger(organizationId: string, days = 30, limit = 100): Promise<AiUsageLedgerRecord[]> {
+    const since = new Date(Date.now() - days * 86_400_000).toISOString();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('ai_usage_ledger')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .gte('created_at', since)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      return (data || []) as AiUsageLedgerRecord[];
+    }
+    return sqlite
+      .prepare('SELECT * FROM ai_usage_ledger WHERE organization_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT ?')
+      .all(organizationId, since, limit) as AiUsageLedgerRecord[];
+  },
+
+  async getWorkspaceAiUsageSummary(organizationId: string) {
+    const todayPrefix = nowIso().slice(0, 10);
+    const monthPrefix = nowIso().slice(0, 7);
+    const ledger = await this.listAiUsageLedger(organizationId, 31, 1000);
+    const monthRows = ledger.filter((r) => r.created_at.startsWith(monthPrefix));
+    const todayRows = monthRows.filter((r) => r.created_at.startsWith(todayPrefix));
+    return {
+      usageToday: {
+        creditsUsed: todayRows.reduce((a, r) => a + Number(r.credits_consumed || 0), 0),
+        requests: todayRows.length,
+        tokens: todayRows.reduce((a, r) => a + Number(r.total_tokens || 0), 0),
+        estimatedCostCents: Number(todayRows.reduce((a, r) => a + Number(r.estimated_cost_cents || 0), 0).toFixed(4)),
+      },
+      usageMonth: {
+        creditsUsed: monthRows.reduce((a, r) => a + Number(r.credits_consumed || 0), 0),
+        requests: monthRows.length,
+        tokens: monthRows.reduce((a, r) => a + Number(r.total_tokens || 0), 0),
+        estimatedCostCents: Number(monthRows.reduce((a, r) => a + Number(r.estimated_cost_cents || 0), 0).toFixed(4)),
+      },
+      recentUsage: ledger.slice(0, 25),
+    };
+  },
+
+  async getPlatformAiOverview() {
+    const config = await this.getPlatformAiConfig();
+    const since30d = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const todayPrefix = nowIso().slice(0, 10);
+    const currentMonth = nowIso().slice(0, 7);
+
+    let orgs: Organization[] = [];
+    let ledger: AiUsageLedgerRecord[] = [];
+    let wsSettingsList: WorkspaceAiSettings[] = [];
+    let balances: WorkspaceCreditBalance[] = [];
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const [oRes, lRes, wRes, bRes] = await Promise.all([
+        supabaseClient.from('organizations').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('ai_usage_ledger').select('*').gte('created_at', since30d).order('created_at', { ascending: false }).limit(3000),
+        supabaseClient.from('workspace_ai_settings').select('*'),
+        supabaseClient.from('workspace_credit_balances').select('*').eq('period_month', currentMonth),
+      ]);
+      orgs = (oRes.data || []) as Organization[];
+      ledger = (lRes.data || []) as AiUsageLedgerRecord[];
+      wsSettingsList = (wRes.data || []) as WorkspaceAiSettings[];
+      balances = (bRes.data || []) as WorkspaceCreditBalance[];
+    } else {
+      orgs = sqlite.prepare('SELECT * FROM organizations ORDER BY created_at DESC').all() as Organization[];
+      ledger = sqlite
+        .prepare('SELECT * FROM ai_usage_ledger WHERE created_at >= ? ORDER BY created_at DESC LIMIT 3000')
+        .all(since30d) as AiUsageLedgerRecord[];
+      wsSettingsList = (sqlite.prepare('SELECT * FROM workspace_ai_settings').all() as Array<Record<string, unknown>>).map((r) => ({
+        id: String(r.id),
+        organization_id: String(r.organization_id),
+        ai_mode: r.ai_mode === 'byok' ? 'byok' : 'managed',
+        preferred_model: String(r.preferred_model || 'gemini-4-hydrogen'),
+        monthly_credit_limit: Number(r.monthly_credit_limit ?? 150),
+        daily_credit_limit: Number(r.daily_credit_limit ?? 50),
+        monthly_usd_cap_cents: Number(r.monthly_usd_cap_cents ?? 1500),
+        daily_usd_cap_cents: Number(r.daily_usd_cap_cents ?? 300),
+        ai_restricted: Boolean(r.ai_restricted),
+        restriction_reason: String(r.restriction_reason || ''),
+        updated_at: String(r.updated_at || nowIso()),
+      }));
+      balances = (
+        sqlite.prepare('SELECT * FROM workspace_credit_balances WHERE period_month = ?').all(currentMonth) as Array<Record<string, unknown>>
+      ).map((r) => {
+        const allocated = Number(r.allocated_credits ?? 0);
+        const bonus = Number(r.bonus_credits ?? 0);
+        const used = Number(r.used_credits ?? 0);
+        return {
+          id: String(r.id),
+          organization_id: String(r.organization_id),
+          period_month: String(r.period_month),
+          allocated_credits: allocated,
+          bonus_credits: bonus,
+          used_credits: used,
+          refunded_credits: Number(r.refunded_credits ?? 0),
+          remaining_credits: Math.max(0, allocated + bonus - used),
+          updated_at: String(r.updated_at || nowIso()),
+        };
+      });
+    }
+
+    const opMap = new Map<string, { operation: string; requests: number; credits: number; tokens: number; cost_cents: number; failed: number }>();
+    for (const row of ledger) {
+      const e = opMap.get(row.operation) || { operation: row.operation, requests: 0, credits: 0, tokens: 0, cost_cents: 0, failed: 0 };
+      e.requests += 1;
+      e.credits += Number(row.credits_consumed || 0);
+      e.tokens += Number(row.total_tokens || 0);
+      e.cost_cents += Number(row.estimated_cost_cents || 0);
+      if (row.status !== 'success') e.failed += 1;
+      opMap.set(row.operation, e);
+    }
+
+    const wsMap = new Map(wsSettingsList.map((w) => [w.organization_id, w]));
+    const balMap = new Map(balances.map((b) => [b.organization_id, b]));
+
+    const byWorkspace = await Promise.all(
+      orgs.map(async (o) => {
+        const ws = wsMap.get(o.id) || (await this.getWorkspaceAiSettings(o.id));
+        const bal = balMap.get(o.id) || (await this.getOrCreateCreditBalance(o.id, currentMonth));
+        const wsRows = ledger.filter((l) => l.organization_id === o.id);
+        return {
+          organization_id: o.id,
+          organization_name: o.name,
+          ai_mode: ws.ai_mode,
+          preferred_model: ws.preferred_model,
+          ai_restricted: ws.ai_restricted,
+          monthly_credit_limit: ws.monthly_credit_limit,
+          daily_credit_limit: ws.daily_credit_limit,
+          allocated_credits: bal.allocated_credits,
+          bonus_credits: bal.bonus_credits,
+          used_credits: bal.used_credits,
+          remaining_credits: Math.max(0, bal.allocated_credits + bal.bonus_credits - bal.used_credits),
+          requests_30d: wsRows.length,
+          tokens_30d: wsRows.reduce((a, r) => a + Number(r.total_tokens || 0), 0),
+          cost_cents_30d: Number(wsRows.reduce((a, r) => a + Number(r.estimated_cost_cents || 0), 0).toFixed(4)),
+        };
+      })
+    );
+
+    const activeWorkspaceIds = new Set(ledger.map((l) => l.organization_id));
+
+    return {
+      config,
+      summary: {
+        totalRequests30d: ledger.length,
+        managedRequests30d: ledger.filter((l) => l.ai_mode === 'managed').length,
+        byokRequests30d: ledger.filter((l) => l.ai_mode === 'byok').length,
+        failedRequests30d: ledger.filter((l) => l.status === 'failed').length,
+        refundedRequests30d: ledger.filter((l) => l.status === 'refunded').length,
+        totalTokens30d: ledger.reduce((a, l) => a + Number(l.total_tokens || 0), 0),
+        totalEstimatedCostCents30d: Number(ledger.reduce((a, l) => a + Number(l.estimated_cost_cents || 0), 0).toFixed(4)),
+        todayEstimatedCostCents: Number(
+          ledger
+            .filter((l) => l.created_at.startsWith(todayPrefix))
+            .reduce((a, l) => a + Number(l.estimated_cost_cents || 0), 0)
+            .toFixed(4)
+        ),
+        totalCreditsConsumed30d: ledger.reduce((a, l) => a + Number(l.credits_consumed || 0), 0),
+        activeAiWorkspaces: activeWorkspaceIds.size,
+      },
+      byOperation: Array.from(opMap.values()).sort((a, b) => b.requests - a.requests),
+      byWorkspace,
+      recentLedger: ledger.slice(0, 40),
+    };
   },
 };

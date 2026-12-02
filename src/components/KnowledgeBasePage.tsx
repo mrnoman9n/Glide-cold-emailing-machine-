@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { BookOpen, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import type { KnowledgeEntry } from '../types.ts';
+import { EmptyState, PageHeader, ui } from './ui/Primitives.tsx';
 
 const CATEGORIES = [
   'positioning',
@@ -137,72 +138,69 @@ export function KnowledgeBasePage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-white tracking-tight">AI Knowledge Base</h1>
-          <p className="text-sm text-slate-400 mt-0.5">
-            GLIDE Media offers, value propositions, objection handling, and case studies retrieved semantically before writing emails.
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          <label className="px-3.5 py-2 text-xs font-medium bg-[#0F1629] hover:bg-slate-800 border border-slate-700/80 text-slate-200 rounded-lg flex items-center gap-2 cursor-pointer whitespace-nowrap">
-            <Upload className="w-3.5 h-3.5" />
-            <span>Upload .txt / .md</span>
-            <input
-              type="file"
-              accept=".txt,.md"
-              className="hidden"
-              onChange={(e) => e.target.files?.[0] && handleUploadDoc(e.target.files[0])}
-            />
-          </label>
-          <button
-            onClick={openAdd}
-            className="px-3.5 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add Knowledge</span>
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        title="AI Knowledge Base"
+        description="Workspace offers, value propositions, objection handling, and case studies retrieved semantically before writing emails."
+        actions={
+          <>
+            <label className={`${ui.btnSecondary} cursor-pointer`}>
+              <Upload className="w-3.5 h-3.5" />
+              <span>Upload .txt / .md</span>
+              <input
+                type="file"
+                accept=".txt,.md"
+                className="hidden"
+                onChange={(e) => e.target.files?.[0] && handleUploadDoc(e.target.files[0])}
+              />
+            </label>
+            <button type="button" onClick={openAdd} className={ui.btnPrimary}>
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Knowledge</span>
+            </button>
+          </>
+        }
+      />
 
       {banner && (
-        <div className="text-xs px-4 py-2.5 rounded-lg border border-slate-700 bg-[#0B101E] text-slate-200 flex items-center justify-between">
+        <div className={`${ui.card} px-4 py-2.5 text-xs text-[#0F172A] dark:text-slate-200 flex items-center justify-between`}>
           <span>{banner}</span>
-          <button onClick={() => setBanner(null)} className="text-slate-400 hover:text-white">
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="text-[#575353] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-white"
+          >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
       {/* Semantic Retrieval Sandbox */}
-      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-3">
-        <div className="text-xs font-semibold text-white">Semantic Vector Retrieval Tester (pgvector / gemini-embedding-2)</div>
+      <div className={`${ui.card} p-5 space-y-3`}>
+        <div className="text-xs font-semibold text-[#0F172A] dark:text-white">
+          Semantic Vector Retrieval Tester (pgvector / gemini-embedding-2)
+        </div>
         <form onSubmit={handleSemanticSearch} className="flex gap-2">
           <div className="relative flex-1">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+            <Search className="w-3.5 h-3.5 text-[#575353] dark:text-slate-500 absolute left-3 top-2.5" />
             <input
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Test what the Copywriter Agent retrieves, e.g. 'HVAC emergency calls after 5pm'"
-              className="w-full bg-[#060913] border border-slate-800 rounded-lg pl-9 pr-3 py-2 text-xs text-white"
+              className={`${ui.input} pl-9`}
             />
           </div>
-          <button
-            type="submit"
-            disabled={searching}
-            className="px-4 py-2 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-white rounded-lg whitespace-nowrap"
-          >
+          <button type="submit" disabled={searching} className={ui.btnSecondary}>
             {searching ? 'Searching...' : 'Test Retrieval'}
           </button>
         </form>
         {searchResults.length > 0 && (
-          <div className="divide-y divide-slate-800/60 pt-2">
+          <div className={`${ui.tableDivider} pt-2`}>
             {searchResults.map((r, i) => (
               <div key={i} className="py-2.5 text-xs space-y-1">
-                <div className="font-mono text-[11px] text-blue-400 tabular-nums">
+                <div className="font-mono text-[11px] text-[#2671F9] tabular-nums">
                   Similarity: {(r.similarity * 100).toFixed(1)}%
                 </div>
-                <p className="text-slate-300 leading-relaxed whitespace-pre-wrap">{r.chunk_text}</p>
+                <p className="text-[#575353] dark:text-slate-300 leading-relaxed whitespace-pre-wrap">{r.chunk_text}</p>
               </div>
             ))}
           </div>
@@ -210,41 +208,62 @@ export function KnowledgeBasePage() {
       </div>
 
       {/* Knowledge Entries */}
-      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg divide-y divide-slate-800/70">
+      <div className={`${ui.card} ${ui.tableDivider}`}>
         {loading ? (
-          <div className="p-6 text-xs text-slate-400">Loading knowledge base...</div>
+          <div className="p-6 text-xs text-[#575353] dark:text-slate-400">Loading knowledge base...</div>
         ) : entries.length === 0 ? (
-          <div className="py-12 text-center text-xs text-slate-400">
-            No knowledge entries yet. Add GLIDE Media service details so the AI Copywriter stays grounded.
-          </div>
+          <EmptyState
+            icon={BookOpen}
+            title="No knowledge entries yet"
+            description="Add your company offers, positioning, and case studies so the AI Copywriter stays grounded in real capabilities."
+            actionLabel="Add Knowledge"
+            onAction={openAdd}
+          />
         ) : (
           entries.map((entry) => (
             <div key={entry.id} className="p-5 flex flex-col md:flex-row md:items-start justify-between gap-4">
               <div className="space-y-1.5 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <BookOpen className="w-4 h-4 text-blue-400 shrink-0" />
-                  <h3 className="text-sm font-semibold text-white">{entry.title}</h3>
-                  <span className="text-xs text-slate-500">·</span>
-                  <span className="text-xs text-slate-400 capitalize">{entry.category.replace(/_/g, ' ')}</span>
-                  <span className="text-xs text-slate-500">·</span>
-                  <span className={`text-xs font-mono ${entry.status === 'indexed' ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  <BookOpen className="w-4 h-4 text-[#2671F9] shrink-0" />
+                  <h3 className="text-sm font-semibold text-[#0F172A] dark:text-white">{entry.title}</h3>
+                  <span className="text-xs text-[#575353]/50 dark:text-slate-500">·</span>
+                  <span className="text-xs text-[#575353] dark:text-slate-400 capitalize">
+                    {entry.category.replace(/_/g, ' ')}
+                  </span>
+                  <span className="text-xs text-[#575353]/50 dark:text-slate-500">·</span>
+                  <span
+                    className={`text-xs font-mono ${
+                      entry.status === 'indexed' ? 'text-[#0F766E] dark:text-emerald-400' : 'text-[#FEA00A]'
+                    }`}
+                  >
                     {entry.status === 'indexed' ? `${entry.chunk_count} vectors` : 'Pending embedding'}
                   </span>
                 </div>
-                <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-wrap">{entry.content}</p>
+                <p className="text-xs text-[#575353] dark:text-slate-300 leading-relaxed whitespace-pre-wrap">
+                  {entry.content}
+                </p>
               </div>
               <div className="flex items-center gap-3 text-xs shrink-0">
                 <button
+                  type="button"
                   onClick={() => handleReindex(entry.id)}
-                  className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                  className="text-[#2671F9] hover:underline inline-flex items-center gap-1"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Re-embed</span>
                 </button>
-                <button onClick={() => openEdit(entry)} className="text-slate-300 hover:text-white">
+                <button
+                  type="button"
+                  onClick={() => openEdit(entry)}
+                  className="text-[#575353] dark:text-slate-300 hover:text-[#0F172A] dark:hover:text-white"
+                >
                   Edit
                 </button>
-                <button onClick={() => handleDelete(entry.id)} className="text-slate-500 hover:text-rose-400">
+                <button
+                  type="button"
+                  onClick={() => handleDelete(entry.id)}
+                  className="text-[#575353] dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400"
+                >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -254,33 +273,28 @@ export function KnowledgeBasePage() {
       </div>
 
       {showModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div className="bg-[#0B101E] border border-slate-800 rounded-xl w-full max-w-xl p-6 space-y-4">
+        <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+          <div className={`${ui.card} w-full max-w-xl p-6 space-y-4`}>
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">
+              <h2 className="text-base font-semibold text-[#0F172A] dark:text-white font-display">
                 {editing ? 'Edit Knowledge Entry' : 'Add Knowledge Entry'}
               </h2>
-              <button onClick={() => setShowModal(false)} className="text-slate-400 hover:text-white">
+              <button
+                type="button"
+                onClick={() => setShowModal(false)}
+                className="text-[#575353] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-white"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <form onSubmit={handleSave} className="space-y-4 text-xs">
               <div>
-                <label className="block text-slate-400 mb-1">Title *</label>
-                <input
-                  required
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
-                />
+                <label className="block text-[#575353] dark:text-slate-400 mb-1">Title *</label>
+                <input required value={title} onChange={(e) => setTitle(e.target.value)} className={ui.input} />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Category</label>
-                <select
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white capitalize"
-                >
+                <label className="block text-[#575353] dark:text-slate-400 mb-1">Category</label>
+                <select value={category} onChange={(e) => setCategory(e.target.value)} className={`${ui.input} capitalize`}>
                   {CATEGORIES.map((c) => (
                     <option key={c} value={c}>
                       {c.replace(/_/g, ' ')}
@@ -289,28 +303,20 @@ export function KnowledgeBasePage() {
                 </select>
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Content *</label>
+                <label className="block text-[#575353] dark:text-slate-400 mb-1">Content *</label>
                 <textarea
                   required
                   rows={8}
                   value={content}
                   onChange={(e) => setContent(e.target.value)}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white leading-relaxed"
+                  className={`${ui.input} leading-relaxed`}
                 />
               </div>
               <div className="flex justify-end gap-3">
-                <button
-                  type="button"
-                  onClick={() => setShowModal(false)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg"
-                >
+                <button type="button" onClick={() => setShowModal(false)} className={ui.btnSecondary}>
                   Cancel
                 </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded-lg"
-                >
+                <button type="submit" disabled={saving} className={ui.btnPrimary}>
                   {saving ? 'Saving & Embedding...' : 'Save & Index'}
                 </button>
               </div>

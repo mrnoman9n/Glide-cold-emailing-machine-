@@ -1,4 +1,7 @@
 export type UserRole = 'owner' | 'admin' | 'member';
+export type WorkspaceRole = 'workspace_owner' | 'workspace_member';
+export type PlatformRole = 'super_admin' | 'user';
+export type UserAccountStatus = 'active' | 'suspended';
 
 export type ResearchStatus = 'pending' | 'researching' | 'completed' | 'failed' | 'skipped';
 export type OutreachStatus =
@@ -37,6 +40,22 @@ export type UsageAgentSlug = AgentSlug | 'knowledge_embedding' | 'system_test';
 export type GeminiKeyStatus = 'untested' | 'active' | 'rate_limited' | 'error' | 'disabled';
 export type AgentKeyPoolMode = 'all_eligible' | 'specific_keys';
 
+export type MailboxProviderType =
+  | 'google_oauth'
+  | 'microsoft_oauth'
+  | 'gmail_app'
+  | 'spacemail'
+  | 'zoho'
+  | 'fastmail'
+  | 'titan'
+  | 'yahoo'
+  | 'icloud'
+  | 'custom_smtp';
+
+export type MailboxConnectionType = 'oauth2' | 'smtp_imap';
+export type MailboxConnectionStatus = 'connected' | 'disconnected' | 'error' | 'token_expired';
+export type EncryptionType = 'ssl' | 'starttls' | 'none';
+
 export type ReplyClassification =
   | 'Interested'
   | 'Positive'
@@ -59,12 +78,32 @@ export interface Organization {
   created_at: string;
 }
 
+export interface WorkspaceMembership {
+  id: string;
+  workspace_id: string;
+  user_id: string;
+  role: WorkspaceRole;
+  created_at: string;
+}
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  role: WorkspaceRole;
+}
+
 export interface User {
   id: string;
   organization_id: string;
   email: string;
   full_name: string;
   role: UserRole;
+  workspace_role: WorkspaceRole;
+  platform_role: PlatformRole;
+  status: UserAccountStatus;
+  email_verified: boolean;
+  email_verified_at: string | null;
   password_hash: string;
   is_active: boolean;
   last_login_at: string | null;
@@ -77,8 +116,42 @@ export interface SafeUser {
   email: string;
   full_name: string;
   role: UserRole;
+  workspace_role: WorkspaceRole;
+  platform_role: PlatformRole;
+  status: UserAccountStatus;
+  email_verified: boolean;
+  email_verified_at: string | null;
   organization_name: string;
   created_at: string;
+}
+
+export interface SubscriptionRecord {
+  id: string;
+  organization_id: string;
+  plan_tier: 'starter' | 'growth' | 'agency' | 'byok_preview';
+  status: 'active' | 'trialing' | 'past_due' | 'suspended' | 'cancelled';
+  monthly_price_cents: number;
+  lead_limit: number;
+  mailbox_limit: number;
+  daily_email_limit: number;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface SupportTicket {
+  id: string;
+  organization_id: string | null;
+  user_id: string | null;
+  ticket_code: string;
+  name: string;
+  email: string;
+  company: string;
+  subject: string;
+  message: string;
+  status: 'open' | 'in_progress' | 'resolved';
+  admin_note: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface Lead {
@@ -121,6 +194,8 @@ export interface LeadResearch {
   confidence_score: number;
   source_urls: string[];
   raw_markdown: string;
+  crawl_provider?: string;
+  content_hash?: string;
   created_at: string;
   updated_at: string;
 }
@@ -130,18 +205,29 @@ export interface Mailbox {
   organization_id: string;
   email: string;
   display_name: string;
+  provider: MailboxProviderType;
+  connection_type: MailboxConnectionType;
+  connection_status: MailboxConnectionStatus;
   smtp_host: string;
   smtp_port: number;
+  smtp_encryption: EncryptionType;
   smtp_user: string;
   smtp_pass_enc: string;
   imap_host: string;
   imap_port: number;
+  imap_encryption: EncryptionType;
   imap_user: string;
   imap_pass_enc: string;
+  encrypted_access_token: string;
+  encrypted_refresh_token: string;
+  token_expires_at: string | null;
+  oauth_scopes: string[];
   daily_limit: number;
   sent_today: number;
   total_sent: number;
+  replies_received: number;
   last_reset_date: string;
+  last_sync_at: string | null;
   is_enabled: boolean;
   health_status: 'healthy' | 'unverified' | 'error' | 'disabled';
   last_checked_at: string | null;
@@ -150,9 +236,13 @@ export interface Mailbox {
   updated_at: string;
 }
 
-export type SafeMailbox = Omit<Mailbox, 'smtp_pass_enc' | 'imap_pass_enc'> & {
+export type SafeMailbox = Omit<
+  Mailbox,
+  'smtp_pass_enc' | 'imap_pass_enc' | 'encrypted_access_token' | 'encrypted_refresh_token'
+> & {
   has_smtp_password: boolean;
   has_imap_password: boolean;
+  has_oauth_tokens: boolean;
 };
 
 export interface Campaign {
@@ -496,3 +586,91 @@ export interface VariantPerformance {
   reply_rate: number;
   positive_rate: number;
 }
+
+export type AiUsageMode = 'byok' | 'managed';
+
+export type AiOperationType =
+  | 'quick_email'
+  | 'three_variations'
+  | 'followup_sequence'
+  | 'deep_research'
+  | 'reply_analysis'
+  | 'knowledge_embedding'
+  | 'optimizer'
+  | 'assistant';
+
+export interface PlatformAiConfig {
+  id: string;
+  managed_ai_enabled: boolean;
+  default_model: string;
+  default_monthly_credits: number;
+  default_daily_credit_limit: number;
+  global_daily_usd_cap_cents: number;
+  global_monthly_usd_cap_cents: number;
+  max_output_tokens: number;
+  max_input_chars: number;
+  request_timeout_ms: number;
+  max_retries: number;
+  credit_costs: Record<AiOperationType, number>;
+  updated_at: string;
+}
+
+export interface WorkspaceAiSettings {
+  id: string;
+  organization_id: string;
+  ai_mode: AiUsageMode;
+  preferred_model: string;
+  monthly_credit_limit: number;
+  daily_credit_limit: number;
+  monthly_usd_cap_cents: number;
+  daily_usd_cap_cents: number;
+  ai_restricted: boolean;
+  restriction_reason: string;
+  updated_at: string;
+}
+
+export interface WorkspaceCreditBalance {
+  id: string;
+  organization_id: string;
+  period_month: string;
+  allocated_credits: number;
+  bonus_credits: number;
+  used_credits: number;
+  refunded_credits: number;
+  remaining_credits: number;
+  updated_at: string;
+}
+
+export interface CreditTransaction {
+  id: string;
+  organization_id: string;
+  user_id: string | null;
+  period_month: string;
+  tx_type: 'allocation' | 'deduction' | 'refund' | 'adjustment';
+  credits_delta: number;
+  balance_after: number;
+  operation: string;
+  reference_id: string;
+  reason: string;
+  created_at: string;
+}
+
+export interface AiUsageLedgerRecord {
+  id: string;
+  organization_id: string;
+  user_id: string | null;
+  ai_provider: 'gemini_byok' | 'gemini_managed';
+  ai_mode: AiUsageMode;
+  agent_slug: string;
+  model: string;
+  operation: string;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  credits_consumed: number;
+  estimated_cost_cents: number;
+  status: 'success' | 'failed' | 'refunded';
+  error_message: string;
+  created_at: string;
+}
+

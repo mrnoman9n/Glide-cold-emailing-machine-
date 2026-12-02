@@ -1,11 +1,19 @@
--- GLIDE AI — Production PostgreSQL + pgvector Schema for Supabase
+-- GLIDE — Production PostgreSQL + pgvector Multi-Tenant Schema for Supabase
 -- Run this script in your Supabase SQL Editor to provision all relational tables,
--- indexes, vector similarity RPC, and Row Level Security policies.
+-- indexes, vector similarity RPC, and tenant-scoped Row Level Security policies.
+--
+-- SECURITY NOTE:
+-- 1. Supabase connections using the server-side `service_role` / `SUPABASE_SECRET_KEY`
+--    bypass Row Level Security by design in PostgreSQL. Therefore, GLIDE enforces strict
+--    application-layer tenant scoping (`organization_id` + verified `workspace_memberships`)
+--    on every query in `server/db.ts`.
+-- 2. The RLS policies below enforce strict workspace isolation for any authenticated
+--    PostgREST / client / JWT role (`authenticated`) using `auth.jwt()` / request claims.
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE EXTENSION IF NOT EXISTS vector;
 
--- 1. Organizations (Multi-tenant root)
+-- 1. Organizations / Workspaces (Multi-tenant root)
 CREATE TABLE IF NOT EXISTS organizations (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   name TEXT NOT NULL,
@@ -14,17 +22,32 @@ CREATE TABLE IF NOT EXISTS organizations (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 2. Users
+-- 2. Users (with platform_role separated from customer workspace role)
 CREATE TABLE IF NOT EXISTS users (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   email TEXT NOT NULL UNIQUE,
   full_name TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'admin' CHECK (role IN ('owner', 'admin', 'member')),
+  role TEXT NOT NULL DEFAULT 'owner' CHECK (role IN ('owner', 'admin', 'member')),
+  workspace_role TEXT NOT NULL DEFAULT 'workspace_owner' CHECK (workspace_role IN ('workspace_owner', 'workspace_member')),
+  platform_role TEXT NOT NULL DEFAULT 'user' CHECK (platform_role IN ('super_admin', 'user')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  email_verified_at TIMESTAMPTZ,
   password_hash TEXT NOT NULL,
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   last_login_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2b. Workspace Memberships (Strict multi-workspace user ownership & membership)
+CREATE TABLE IF NOT EXISTS workspace_memberships (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'workspace_owner' CHECK (role IN ('workspace_owner', 'workspace_member')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (workspace_id, user_id)
 );
 
 -- 3. Persistent Sessions
@@ -35,6 +58,72 @@ CREATE TABLE IF NOT EXISTS user_sessions (
   token_hash TEXT NOT NULL UNIQUE,
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3b. Email Verification Tokens (Single-use SHA-256 hash, expiring)
+CREATE TABLE IF NOT EXISTS email_verification_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3c. Password Reset Tokens (Short-lived single-use SHA-256 hash)
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3d. OAuth CSRF State Store (Short-lived single-use nonce)
+CREATE TABLE IF NOT EXISTS oauth_states (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  state_hash TEXT NOT NULL UNIQUE,
+  provider TEXT NOT NULL CHECK (provider IN ('google', 'microsoft')),
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  redirect_uri TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3e. Workspace Subscriptions & Plan Limits
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL UNIQUE REFERENCES organizations(id) ON DELETE CASCADE,
+  plan_tier TEXT NOT NULL DEFAULT 'byok_preview' CHECK (plan_tier IN ('starter', 'growth', 'agency', 'byok_preview')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'trialing', 'past_due', 'suspended', 'cancelled')),
+  monthly_price_cents INTEGER NOT NULL DEFAULT 0,
+  lead_limit INTEGER NOT NULL DEFAULT 10000,
+  mailbox_limit INTEGER NOT NULL DEFAULT 25,
+  daily_email_limit INTEGER NOT NULL DEFAULT 1000,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3f. Support Tickets
+CREATE TABLE IF NOT EXISTS support_tickets (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  ticket_code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  company TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT 'General Inquiry',
+  message TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'resolved')),
+  admin_note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- 4. Leads
@@ -80,28 +169,44 @@ CREATE TABLE IF NOT EXISTS lead_research (
   confidence_score INTEGER NOT NULL DEFAULT 0 CHECK (confidence_score >= 0 AND confidence_score <= 100),
   source_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
   raw_markdown TEXT NOT NULL DEFAULT '',
+  crawl_provider TEXT NOT NULL DEFAULT '',
+  content_hash TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 6. Mailboxes (SpaceMail SMTP/IMAP with AES-256-GCM encrypted credentials)
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS crawl_provider TEXT NOT NULL DEFAULT '';
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS content_hash TEXT NOT NULL DEFAULT '';
+
+-- 6. Mailboxes (Universal OAuth 2.0 & SMTP/IMAP with AES-256-GCM encrypted credentials)
 CREATE TABLE IF NOT EXISTS mailboxes (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   email TEXT NOT NULL,
   display_name TEXT NOT NULL DEFAULT '',
+  provider TEXT NOT NULL DEFAULT 'spacemail',
+  connection_type TEXT NOT NULL DEFAULT 'smtp_imap' CHECK (connection_type IN ('oauth2', 'smtp_imap')),
+  connection_status TEXT NOT NULL DEFAULT 'connected' CHECK (connection_status IN ('connected', 'disconnected', 'error', 'token_expired')),
   smtp_host TEXT NOT NULL DEFAULT 'mail.spacemail.com',
   smtp_port INTEGER NOT NULL DEFAULT 465,
-  smtp_user TEXT NOT NULL,
-  smtp_pass_enc TEXT NOT NULL,
+  smtp_encryption TEXT NOT NULL DEFAULT 'ssl' CHECK (smtp_encryption IN ('ssl', 'starttls', 'none')),
+  smtp_user TEXT NOT NULL DEFAULT '',
+  smtp_pass_enc TEXT NOT NULL DEFAULT '',
   imap_host TEXT NOT NULL DEFAULT 'mail.spacemail.com',
   imap_port INTEGER NOT NULL DEFAULT 993,
-  imap_user TEXT NOT NULL,
-  imap_pass_enc TEXT NOT NULL,
+  imap_encryption TEXT NOT NULL DEFAULT 'ssl' CHECK (imap_encryption IN ('ssl', 'starttls', 'none')),
+  imap_user TEXT NOT NULL DEFAULT '',
+  imap_pass_enc TEXT NOT NULL DEFAULT '',
+  encrypted_access_token TEXT NOT NULL DEFAULT '',
+  encrypted_refresh_token TEXT NOT NULL DEFAULT '',
+  token_expires_at TIMESTAMPTZ,
+  oauth_scopes JSONB NOT NULL DEFAULT '[]'::jsonb,
   daily_limit INTEGER NOT NULL DEFAULT 30,
   sent_today INTEGER NOT NULL DEFAULT 0,
   total_sent INTEGER NOT NULL DEFAULT 0,
+  replies_received INTEGER NOT NULL DEFAULT 0,
   last_reset_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  last_sync_at TIMESTAMPTZ,
   is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
   health_status TEXT NOT NULL DEFAULT 'unverified' CHECK (health_status IN ('healthy', 'unverified', 'error', 'disabled')),
   last_checked_at TIMESTAMPTZ,
@@ -178,7 +283,7 @@ CREATE TABLE IF NOT EXISTS email_variations (
   UNIQUE (campaign_lead_id, step_number, variation_index)
 );
 
--- 11. Scheduled Emails (Queue-backed with idempotency + A/B variant attribution)
+-- 11. Scheduled Emails
 CREATE TABLE IF NOT EXISTS scheduled_emails (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -217,7 +322,7 @@ CREATE TABLE IF NOT EXISTS email_events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 13. Conversations (Unified Inbox threads)
+-- 13. Conversations
 CREATE TABLE IF NOT EXISTS conversations (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -252,7 +357,7 @@ CREATE TABLE IF NOT EXISTS messages (
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 15. Suppression Records (CAN-SPAM, UK GDPR, PECR compliance)
+-- 15. Suppression Records
 CREATE TABLE IF NOT EXISTS suppression_records (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -321,7 +426,7 @@ CREATE TABLE IF NOT EXISTS agent_configurations (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 20. Prompt Versions (Audit & rollback history)
+-- 20. Prompt Versions
 CREATE TABLE IF NOT EXISTS prompt_versions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -336,7 +441,7 @@ CREATE TABLE IF NOT EXISTS prompt_versions (
   UNIQUE (agent_id, version_number)
 );
 
--- 21. Background Jobs (Persistent queue)
+-- 21. Background Jobs
 CREATE TABLE IF NOT EXISTS background_jobs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -389,7 +494,7 @@ CREATE TABLE IF NOT EXISTS application_settings (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 24. Auto-Learning Insights (Self-improving feedback loop from campaign results & mistakes)
+-- 24. Auto-Learning Insights
 CREATE TABLE IF NOT EXISTS learning_insights (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -427,7 +532,7 @@ CREATE TABLE IF NOT EXISTS gemini_api_keys (
   UNIQUE (organization_id, key_fingerprint)
 );
 
--- 26. Gemini Rate-Limit & Cooldown Tracker (Scoped by project_scope + model)
+-- 26. Gemini Rate-Limit & Cooldown Tracker
 CREATE TABLE IF NOT EXISTS gemini_rate_limits (
   id TEXT PRIMARY KEY,
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -458,7 +563,88 @@ CREATE TABLE IF NOT EXISTS gemini_usage_logs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Indexes for high-throughput queries
+-- 28. Platform AI Control & Credit Cost Config (Super Admin Global)
+CREATE TABLE IF NOT EXISTS platform_ai_config (
+  id TEXT PRIMARY KEY DEFAULT 'default',
+  managed_ai_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  default_model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+  default_monthly_credits INTEGER NOT NULL DEFAULT 150,
+  default_daily_credit_limit INTEGER NOT NULL DEFAULT 50,
+  global_daily_usd_cap_cents INTEGER NOT NULL DEFAULT 300,
+  global_monthly_usd_cap_cents INTEGER NOT NULL DEFAULT 1500,
+  max_output_tokens INTEGER NOT NULL DEFAULT 2048,
+  max_input_chars INTEGER NOT NULL DEFAULT 32000,
+  request_timeout_ms INTEGER NOT NULL DEFAULT 28000,
+  max_retries INTEGER NOT NULL DEFAULT 2,
+  credit_costs JSONB NOT NULL DEFAULT '{"quick_email":1,"three_variations":2,"followup_sequence":2,"deep_research":3,"reply_analysis":1,"knowledge_embedding":1,"optimizer":1,"assistant":1}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 29. Workspace AI Settings (BYOK vs Managed Mode & Per-Workspace Caps)
+CREATE TABLE IF NOT EXISTS workspace_ai_settings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL UNIQUE REFERENCES organizations(id) ON DELETE CASCADE,
+  ai_mode TEXT NOT NULL DEFAULT 'managed' CHECK (ai_mode IN ('byok', 'managed')),
+  preferred_model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+  monthly_credit_limit INTEGER NOT NULL DEFAULT 150,
+  daily_credit_limit INTEGER NOT NULL DEFAULT 50,
+  monthly_usd_cap_cents INTEGER NOT NULL DEFAULT 1500,
+  daily_usd_cap_cents INTEGER NOT NULL DEFAULT 300,
+  ai_restricted BOOLEAN NOT NULL DEFAULT FALSE,
+  restriction_reason TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 30. Workspace Monthly Credit Balances
+CREATE TABLE IF NOT EXISTS workspace_credit_balances (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  period_month TEXT NOT NULL,
+  allocated_credits INTEGER NOT NULL DEFAULT 150,
+  bonus_credits INTEGER NOT NULL DEFAULT 0,
+  used_credits INTEGER NOT NULL DEFAULT 0,
+  refunded_credits INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (organization_id, period_month)
+);
+
+-- 31. Credit Transactions Ledger
+CREATE TABLE IF NOT EXISTS credit_transactions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  period_month TEXT NOT NULL,
+  tx_type TEXT NOT NULL CHECK (tx_type IN ('allocation', 'deduction', 'refund', 'adjustment')),
+  credits_delta INTEGER NOT NULL,
+  balance_after INTEGER NOT NULL,
+  operation TEXT NOT NULL DEFAULT '',
+  reference_id TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 32. AI Usage & Cost Ledger (Tokens, Credits, Cost Cents)
+CREATE TABLE IF NOT EXISTS ai_usage_ledger (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  ai_provider TEXT NOT NULL CHECK (ai_provider IN ('gemini_byok', 'gemini_managed')),
+  ai_mode TEXT NOT NULL CHECK (ai_mode IN ('byok', 'managed')),
+  agent_slug TEXT NOT NULL,
+  model TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  credits_consumed INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_cents DOUBLE PRECISION NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK (status IN ('success', 'failed', 'refunded')),
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Indexes
+CREATE INDEX IF NOT EXISTS idx_memberships_user ON workspace_memberships (user_id, workspace_id);
 CREATE INDEX IF NOT EXISTS idx_leads_org_status ON leads (organization_id, outreach_status, research_status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_due ON scheduled_emails (status, scheduled_for_utc);
 CREATE INDEX IF NOT EXISTS idx_email_events_org_type ON email_events (organization_id, event_type, created_at DESC);
@@ -470,6 +656,8 @@ CREATE INDEX IF NOT EXISTS idx_learning_insights_org ON learning_insights (organ
 CREATE INDEX IF NOT EXISTS idx_gemini_keys_org ON gemini_api_keys (organization_id, is_enabled);
 CREATE INDEX IF NOT EXISTS idx_gemini_rate_limits_org ON gemini_rate_limits (organization_id, project_scope, model);
 CREATE INDEX IF NOT EXISTS idx_gemini_usage_logs_org_created ON gemini_usage_logs (organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_credit_tx_org_created ON credit_transactions (organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_ledger_org_created ON ai_usage_ledger (organization_id, created_at DESC);
 
 -- Vector similarity search helper for pgvector
 CREATE OR REPLACE FUNCTION match_knowledge_embeddings (
@@ -494,10 +682,33 @@ CREATE OR REPLACE FUNCTION match_knowledge_embeddings (
   LIMIT match_count;
 $$;
 
+-- Helper returning verified tenant organization_id / user_id from JWT claims or app context
+CREATE OR REPLACE FUNCTION public.glide_current_org_id() RETURNS UUID
+LANGUAGE SQL STABLE AS $$
+  SELECT COALESCE(
+    NULLIF(current_setting('app.current_organization_id', true), '')::UUID,
+    NULLIF((current_setting('request.jwt.claims', true)::jsonb ->> 'organization_id'), '')::UUID
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.glide_current_user_id() RETURNS UUID
+LANGUAGE SQL STABLE AS $$
+  SELECT COALESCE(
+    NULLIF(current_setting('app.current_user_id', true), '')::UUID,
+    auth.uid()
+  );
+$$;
+
 -- Enable Row Level Security across all tenant tables
 ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workspace_memberships ENABLE ROW LEVEL SECURITY;
 ALTER TABLE user_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE email_verification_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE password_reset_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE oauth_states ENABLE ROW LEVEL SECURITY;
+ALTER TABLE subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE support_tickets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE leads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE lead_research ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mailboxes ENABLE ROW LEVEL SECURITY;
@@ -523,3 +734,71 @@ ALTER TABLE learning_insights ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_api_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_rate_limits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_usage_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workspace_ai_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workspace_credit_balances ENABLE ROW LEVEL SECURITY;
+ALTER TABLE credit_transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ai_usage_ledger ENABLE ROW LEVEL SECURITY;
+
+-- Tenant-scoped RLS Policies (idempotent drop + create)
+DO $$
+DECLARE
+  tbl TEXT;
+BEGIN
+  FOREACH tbl IN ARRAY ARRAY[
+    'leads', 'lead_research', 'mailboxes', 'campaigns', 'email_sequences',
+    'campaign_leads', 'email_variations', 'scheduled_emails', 'email_events',
+    'conversations', 'messages', 'suppression_records', 'knowledge_base',
+    'knowledge_embeddings', 'ai_agents', 'agent_configurations', 'prompt_versions',
+    'background_jobs', 'activity_logs', 'notifications', 'application_settings',
+    'learning_insights', 'gemini_api_keys', 'gemini_rate_limits', 'gemini_usage_logs',
+    'subscriptions', 'workspace_ai_settings', 'workspace_credit_balances',
+    'credit_transactions', 'ai_usage_ledger'
+  ]
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS glide_tenant_isolation ON %I;', tbl);
+    EXECUTE format(
+      'CREATE POLICY glide_tenant_isolation ON %I FOR ALL USING (organization_id = public.glide_current_org_id()) WITH CHECK (organization_id = public.glide_current_org_id());',
+      tbl
+    );
+  END LOOP;
+END $$;
+
+DROP POLICY IF EXISTS glide_org_isolation ON organizations;
+CREATE POLICY glide_org_isolation ON organizations
+  FOR ALL USING (id = public.glide_current_org_id())
+  WITH CHECK (id = public.glide_current_org_id());
+
+DROP POLICY IF EXISTS glide_users_isolation ON users;
+CREATE POLICY glide_users_isolation ON users
+  FOR ALL USING (organization_id = public.glide_current_org_id() OR id = public.glide_current_user_id())
+  WITH CHECK (organization_id = public.glide_current_org_id());
+
+DROP POLICY IF EXISTS glide_memberships_isolation ON workspace_memberships;
+CREATE POLICY glide_memberships_isolation ON workspace_memberships
+  FOR ALL USING (user_id = public.glide_current_user_id() OR workspace_id = public.glide_current_org_id())
+  WITH CHECK (workspace_id = public.glide_current_org_id());
+
+DROP POLICY IF EXISTS glide_sessions_isolation ON user_sessions;
+CREATE POLICY glide_sessions_isolation ON user_sessions
+  FOR ALL USING (user_id = public.glide_current_user_id())
+  WITH CHECK (user_id = public.glide_current_user_id());
+
+DROP POLICY IF EXISTS glide_email_verifications_isolation ON email_verification_tokens;
+CREATE POLICY glide_email_verifications_isolation ON email_verification_tokens
+  FOR ALL USING (user_id = public.glide_current_user_id())
+  WITH CHECK (user_id = public.glide_current_user_id());
+
+DROP POLICY IF EXISTS glide_password_resets_isolation ON password_reset_tokens;
+CREATE POLICY glide_password_resets_isolation ON password_reset_tokens
+  FOR ALL USING (user_id = public.glide_current_user_id())
+  WITH CHECK (user_id = public.glide_current_user_id());
+
+DROP POLICY IF EXISTS glide_oauth_states_isolation ON oauth_states;
+CREATE POLICY glide_oauth_states_isolation ON oauth_states
+  FOR ALL USING (organization_id = public.glide_current_org_id() AND user_id = public.glide_current_user_id())
+  WITH CHECK (organization_id = public.glide_current_org_id() AND user_id = public.glide_current_user_id());
+
+DROP POLICY IF EXISTS glide_support_tickets_isolation ON support_tickets;
+CREATE POLICY glide_support_tickets_isolation ON support_tickets
+  FOR ALL USING (organization_id = public.glide_current_org_id())
+  WITH CHECK (organization_id = public.glide_current_org_id());

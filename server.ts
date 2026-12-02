@@ -8,6 +8,7 @@ import {
   ENV_GEMINI_KEY_ID,
   generateAndScoreVariations,
   generateCampaignInsights,
+  generateQuickEmailDraft,
   hasAvailableGeminiKey,
   indexKnowledgeEntry,
   retrieveRelevantKnowledge,
@@ -32,17 +33,72 @@ import { getDiscordWebhookUrl, sendDiscordNotification } from './server/discord.
 import {
   normalizeMailboxPassword,
   pollMailboxImap,
-  sendMailViaSmtp,
-  testImapConnection,
-  testSmtpConnection,
+  sendMailViaProvider,
 } from './server/mailer.ts';
-import { getFirecrawlApiKey, researchLeadWebsite, testFirecrawlConnection } from './server/research.ts';
-import type { SafeMailbox, SafeUser, User } from './server/types.ts';
+import {
+  buildGoogleAuthUrl,
+  buildMicrosoftAuthUrl,
+  exchangeGoogleAuthCode,
+  exchangeMicrosoftAuthCode,
+  fetchGoogleUserProfile,
+  fetchMicrosoftUserProfile,
+  getEmailProvider,
+  GUIDED_PROVIDER_PRESETS,
+  inferMailboxProvider,
+  isGoogleOAuthConfigured,
+  isMicrosoftOAuthConfigured,
+} from './server/providers/index.ts';
+import {
+  getCrawlerDiagnostics,
+  getFirecrawlApiKey,
+  researchLeadWebsite,
+  testCrawlerConnection,
+  testFirecrawlConnection,
+} from './server/research.ts';
+import {
+  aiEndpointLimiter,
+  authLoginLimiter,
+  authRecoveryLimiter,
+  authRegisterLimiter,
+  corsProtectionMiddleware,
+  getCanonicalBaseUrl,
+  isValidEmailFormat,
+  oauthEndpointLimiter,
+  publicContactLimiter,
+  sanitizeMultiline,
+  sanitizeSingleLine,
+  securityHeadersMiddleware,
+} from './server/security.ts';
+import {
+  getTransactionalEmailStatus,
+  sendPasswordResetEmail,
+  sendVerificationEmail,
+} from './server/transactionalEmail.ts';
+import type {
+  AiOperationType,
+  AiUsageMode,
+  EncryptionType,
+  MailboxConnectionType,
+  MailboxProviderType,
+  SafeMailbox,
+  SafeUser,
+  User,
+  VariantCode,
+} from './server/types.ts';
 import { attachWebSocketServer, broadcastToOrg, getConnectedClientCount } from './server/ws.ts';
 import { launchCampaignLeads, runWorkerTick, startAutonomousWorker, triggerAsyncWorkerTick } from './server/worker.ts';
 
+function getErrorStatus(err: unknown, fallback = 500): number {
+  if (typeof err === 'object' && err !== null && 'statusCode' in err) {
+    const code = Number((err as { statusCode?: unknown }).statusCode);
+    if (Number.isFinite(code) && code >= 400 && code < 600) return code;
+  }
+  return fallback;
+}
+
 interface AuthedRequest extends Request {
   user?: User & { organization_name: string };
+  sessionTokenHash?: string;
 }
 
 function toSafeUser(u: User & { organization_name: string }): SafeUser {
@@ -52,18 +108,71 @@ function toSafeUser(u: User & { organization_name: string }): SafeUser {
     email: u.email,
     full_name: u.full_name,
     role: u.role,
+    workspace_role: u.workspace_role,
+    platform_role: u.platform_role,
+    status: u.status,
+    email_verified: u.email_verified,
+    email_verified_at: u.email_verified_at,
     organization_name: u.organization_name,
     created_at: u.created_at,
   };
 }
 
 function toSafeMailbox(m: Awaited<ReturnType<typeof db.listMailboxes>>[number]): SafeMailbox {
-  const { smtp_pass_enc, imap_pass_enc, ...rest } = m;
+  const {
+    smtp_pass_enc,
+    imap_pass_enc,
+    encrypted_access_token,
+    encrypted_refresh_token,
+    ...rest
+  } = m;
   return {
     ...rest,
     has_smtp_password: Boolean(smtp_pass_enc),
     has_imap_password: Boolean(imap_pass_enc),
+    has_oauth_tokens: Boolean(encrypted_access_token || encrypted_refresh_token),
   };
+}
+
+function renderOAuthPopupHtml(params: {
+  ok: boolean;
+  provider: 'google' | 'microsoft';
+  email?: string;
+  error?: string;
+}): string {
+  const payload = JSON.stringify(
+    params.ok
+      ? { type: 'OAUTH_MAILBOX_CONNECTED', provider: params.provider, email: params.email || '' }
+      : { type: 'OAUTH_MAILBOX_ERROR', provider: params.provider, error: params.error || 'OAuth authorization failed.' }
+  );
+  const safeMsg = (params.ok
+    ? `Connected ${params.email || 'mailbox'} via ${params.provider === 'google' ? 'Google' : 'Microsoft'}. You can close this window.`
+    : params.error || 'OAuth authorization failed.'
+  )
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  return `<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>GLIDE Mailbox OAuth</title></head>
+  <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:40px;max-width:460px;margin:0 auto;color:#0F172A;background:#F7F7F7;">
+    <div style="background:#ffffff;border:1px solid #E5E8EA;border-radius:12px;padding:24px;">
+      <h2 style="margin:0 0 8px 0;font-size:17px;">${params.ok ? 'Mailbox Connected' : 'Connection Incomplete'}</h2>
+      <p style="margin:0;font-size:13px;line-height:1.6;color:#575353;">${safeMsg}</p>
+    </div>
+    <script>
+      (function() {
+        var payload = ${payload};
+        try {
+          if (window.opener) {
+            window.opener.postMessage(payload, '*');
+            setTimeout(function() { window.close(); }, 350);
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </body>
+</html>`;
 }
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
@@ -74,12 +183,18 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
-    const user = await db.findSessionUser(hashToken(token));
+    const tokenHash = hashToken(token);
+    const user = await db.findSessionUser(tokenHash);
     if (!user) {
       res.status(401).json({ error: 'Session expired or invalid.' });
       return;
     }
+    if (user.status === 'suspended' || !user.is_active) {
+      res.status(403).json({ error: 'Your account has been suspended.' });
+      return;
+    }
     req.user = user;
+    req.sessionTokenHash = tokenHash;
     next();
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Authentication check failed.' });
@@ -87,8 +202,19 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
 }
 
 function requireAdminOrOwner(req: AuthedRequest, res: Response, next: NextFunction): void {
-  if (!req.user || (req.user.role !== 'owner' && req.user.role !== 'admin')) {
-    res.status(403).json({ error: 'Administrator or Owner role required for API key management.' });
+  if (
+    !req.user ||
+    (req.user.workspace_role !== 'workspace_owner' && req.user.role !== 'owner' && req.user.role !== 'admin')
+  ) {
+    res.status(403).json({ error: 'Workspace owner or administrator access required.' });
+    return;
+  }
+  next();
+}
+
+function requireSuperAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user || req.user.platform_role !== 'super_admin') {
+    res.status(403).json({ error: 'Super Admin access required.' });
     return;
   }
   next();
@@ -99,7 +225,9 @@ async function startServer() {
 
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '6mb' }));
+  app.use(securityHeadersMiddleware);
+  app.use(corsProtectionMiddleware);
+  app.use(express.json({ limit: '2mb' }));
 
   const server = http.createServer(app);
   attachWebSocketServer(server);
@@ -204,16 +332,17 @@ async function startServer() {
     res.json({ ok: true, ...result });
   });
 
-  // ===== Authentication Routes =====
+  // ===== Authentication, Verification, Password Recovery & Workspaces =====
   app.get('/api/auth/status', async (_req, res) => {
     const hasUsers = await db.hasAnyUsers();
     res.json({
       hasUsers,
       passcodeConfigured: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+      transactionalEmailConfigured: getTransactionalEmailStatus().configured,
     });
   });
 
-  app.post('/api/auth/setup', async (req, res) => {
+  app.post('/api/auth/setup', authRegisterLimiter, async (req, res) => {
     try {
       const hasUsers = await db.hasAnyUsers();
       if (hasUsers) {
@@ -226,32 +355,308 @@ async function startServer() {
         email?: string;
         password?: string;
       };
-      if (!email || !email.includes('@') || !password || password.length < 8 || !fullName?.trim()) {
-        res.status(400).json({ error: 'Provide full name, valid email, and password (minimum 8 characters).' });
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanName = sanitizeSingleLine(fullName, 120);
+      const cleanOrg = sanitizeSingleLine(orgName, 120);
+
+      if (!isValidEmailFormat(cleanEmail) || !password || password.length < 8 || password.length > 128 || !cleanName) {
+        res.status(400).json({ error: 'Provide full name, valid email, and password (8–128 characters).' });
         return;
       }
 
       const { org, user } = await db.createOrganizationWithOwner({
-        orgName: orgName?.trim() || 'GLIDE Media',
-        fullName: fullName.trim(),
-        email: email.trim().toLowerCase(),
+        orgName: cleanOrg || 'GLIDE Media',
+        fullName: cleanName,
+        email: cleanEmail,
         passwordHash: hashPassword(password),
+        platformRole: 'super_admin',
+        emailVerified: false,
+      });
+
+      const { rawToken: verifyToken, tokenHash: verifyHash } = generateSessionToken();
+      await db.createEmailVerificationToken(
+        user.id,
+        user.email,
+        verifyHash,
+        new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+      );
+      const baseUrl = getCanonicalBaseUrl(req);
+      const verifyDispatch = await sendVerificationEmail({
+        to: user.email,
+        fullName: user.full_name,
+        verifyUrl: `${baseUrl}/?verifyToken=${encodeURIComponent(verifyToken)}`,
       });
 
       const { rawToken, tokenHash } = generateSessionToken();
       const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
       await db.createSession(user.id, org.id, tokenHash, expiresAt);
 
+      const workspaces = await db.listUserWorkspaces(user.id);
       res.json({
         token: rawToken,
         user: toSafeUser({ ...user, organization_name: org.name }),
+        workspaces,
+        verificationEmailSent: verifyDispatch.sent,
+        transactionalConfigured: verifyDispatch.configured,
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Workspace setup failed.' });
     }
   });
 
-  app.post('/api/auth/login', async (req, res) => {
+  app.post('/api/auth/register', authRegisterLimiter, async (req, res) => {
+    try {
+      const { orgName, fullName, email, password } = req.body as {
+        orgName?: string;
+        fullName?: string;
+        email?: string;
+        password?: string;
+      };
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanName = sanitizeSingleLine(fullName, 120);
+      const cleanOrg = sanitizeSingleLine(orgName, 120);
+
+      if (!cleanName || !isValidEmailFormat(cleanEmail) || !password || password.length < 8 || password.length > 128) {
+        res.status(400).json({ error: 'Provide full name, valid work email, and password (8–128 characters).' });
+        return;
+      }
+
+      const existing = await db.findUserByEmail(cleanEmail);
+      if (existing) {
+        res.status(409).json({ error: 'An account with this email already exists. Please sign in instead.' });
+        return;
+      }
+
+      const { org, user } = await db.createOrganizationWithOwner({
+        orgName: cleanOrg || `${cleanName.split(' ')[0]}'s Workspace`,
+        fullName: cleanName,
+        email: cleanEmail,
+        passwordHash: hashPassword(password),
+        platformRole: 'user',
+        emailVerified: false,
+      });
+
+      const { rawToken: verifyToken, tokenHash: verifyHash } = generateSessionToken();
+      await db.createEmailVerificationToken(
+        user.id,
+        user.email,
+        verifyHash,
+        new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+      );
+      const baseUrl = getCanonicalBaseUrl(req);
+      const verifyDispatch = await sendVerificationEmail({
+        to: user.email,
+        fullName: user.full_name,
+        verifyUrl: `${baseUrl}/?verifyToken=${encodeURIComponent(verifyToken)}`,
+      });
+
+      const { rawToken, tokenHash } = generateSessionToken();
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      await db.createSession(user.id, org.id, tokenHash, expiresAt);
+
+      const workspaces = await db.listUserWorkspaces(user.id);
+      res.status(201).json({
+        token: rawToken,
+        user: toSafeUser({ ...user, organization_name: org.name }),
+        workspaces,
+        verificationEmailSent: verifyDispatch.sent,
+        transactionalConfigured: verifyDispatch.configured,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Account registration failed.' });
+    }
+  });
+
+  app.post('/api/auth/verify-email', authRecoveryLimiter, async (req, res) => {
+    try {
+      const token = String((req.body as { token?: string })?.token || '').trim();
+      if (!token) {
+        res.status(400).json({ error: 'Verification token is required.' });
+        return;
+      }
+      const outcome = await db.consumeEmailVerificationToken(hashToken(token));
+      if (!outcome.ok || !outcome.userId) {
+        res.status(400).json({ error: outcome.reason || 'Invalid or expired verification token.' });
+        return;
+      }
+      const updatedUser = await db.findUserById(outcome.userId);
+      if (updatedUser) {
+        await db.logActivity({
+          organization_id: updatedUser.organization_id,
+          actor_id: updatedUser.id,
+          entity_type: 'user',
+          entity_id: updatedUser.id,
+          action: 'email_verified',
+          summary: `Verified account email ${updatedUser.email}`,
+          level: 'info',
+        });
+      }
+      res.json({
+        ok: true,
+        message: 'Your email address has been verified.',
+        user: updatedUser ? toSafeUser(updatedUser) : null,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Email verification failed.' });
+    }
+  });
+
+  app.post('/api/auth/resend-verification', requireAuth, authRecoveryLimiter, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      if (user.email_verified) {
+        res.json({ ok: true, alreadyVerified: true, message: 'Email address is already verified.' });
+        return;
+      }
+      const { rawToken, tokenHash } = generateSessionToken();
+      await db.createEmailVerificationToken(
+        user.id,
+        user.email,
+        tokenHash,
+        new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+      );
+      const baseUrl = getCanonicalBaseUrl(req);
+      const dispatch = await sendVerificationEmail({
+        to: user.email,
+        fullName: user.full_name,
+        verifyUrl: `${baseUrl}/?verifyToken=${encodeURIComponent(rawToken)}`,
+      });
+      res.json({
+        ok: dispatch.sent,
+        sent: dispatch.sent,
+        configured: dispatch.configured,
+        message: dispatch.sent
+          ? `Verification link sent to ${user.email}.`
+          : dispatch.error || 'Transactional email service is not configured.',
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send verification email.' });
+    }
+  });
+
+  app.post('/api/auth/forgot-password', authRecoveryLimiter, async (req, res) => {
+    try {
+      const email = String((req.body as { email?: string })?.email || '').trim().toLowerCase();
+      if (!isValidEmailFormat(email)) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+
+      const txStatus = getTransactionalEmailStatus();
+      const user = await db.findUserByEmail(email);
+      if (user && user.is_active && user.status === 'active') {
+        const { rawToken, tokenHash } = generateSessionToken();
+        const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+        await db.createPasswordResetToken(user.id, user.email, tokenHash, expiresAt);
+        const baseUrl = getCanonicalBaseUrl(req);
+        await sendPasswordResetEmail({
+          to: user.email,
+          fullName: user.full_name,
+          resetUrl: `${baseUrl}/?resetToken=${encodeURIComponent(rawToken)}`,
+        });
+        await db.logActivity({
+          organization_id: user.organization_id,
+          actor_id: user.id,
+          entity_type: 'user',
+          entity_id: user.id,
+          action: 'password_reset_requested',
+          summary: `Password reset token generated for ${user.email}`,
+          level: 'info',
+        });
+      }
+
+      res.status(202).json({
+        ok: true,
+        transactionalConfigured: txStatus.configured,
+        message: txStatus.configured
+          ? 'If an account matches this email, a single-use password reset link has been sent (valid for 30 minutes).'
+          : 'Recovery request recorded. Configure TRANSACTIONAL_SMTP_* or RESEND_API_KEY on the server to deliver reset emails automatically.',
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Password recovery request failed.' });
+    }
+  });
+
+  app.post('/api/auth/reset-password', authRecoveryLimiter, async (req, res) => {
+    try {
+      const { token, newPassword } = req.body as { token?: string; newPassword?: string };
+      if (!token?.trim() || !newPassword || newPassword.length < 8 || newPassword.length > 128) {
+        res.status(400).json({ error: 'Provide a valid reset token and a new password (8–128 characters).' });
+        return;
+      }
+      const outcome = await db.consumePasswordResetToken(hashToken(token.trim()));
+      if (!outcome.ok || !outcome.userId) {
+        res.status(400).json({ error: outcome.reason || 'Invalid or expired password reset token.' });
+        return;
+      }
+
+      await db.updateUserPassword(outcome.userId, hashPassword(newPassword));
+      await db.revokeUserSessions(outcome.userId);
+      const user = await db.findUserById(outcome.userId);
+      if (user) {
+        await db.logActivity({
+          organization_id: user.organization_id,
+          actor_id: user.id,
+          entity_type: 'user',
+          entity_id: user.id,
+          action: 'password_reset_completed',
+          summary: `Password reset completed and active sessions revoked for ${user.email}`,
+          level: 'info',
+        });
+      }
+      res.json({ ok: true, message: 'Password updated successfully. Please sign in with your new password.' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Password reset failed.' });
+    }
+  });
+
+  app.post('/api/public/contact', publicContactLimiter, async (req: AuthedRequest, res) => {
+    try {
+      const { name, email, company, subject, message } = req.body as {
+        name?: string;
+        email?: string;
+        company?: string;
+        subject?: string;
+        message?: string;
+      };
+      const cleanName = sanitizeSingleLine(name, 120);
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanMessage = sanitizeMultiline(message, 4000);
+      if (!cleanName || !isValidEmailFormat(cleanEmail) || !cleanMessage) {
+        res.status(400).json({ error: 'Please complete your name, valid email address, and message.' });
+        return;
+      }
+
+      let authedUser: (User & { organization_name: string }) | null = null;
+      const authHeader = req.headers.authorization || '';
+      const rawToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (rawToken) {
+        authedUser = await db.findSessionUser(hashToken(rawToken));
+      }
+
+      const ticket = await db.createSupportTicket({
+        organization_id: authedUser?.organization_id || null,
+        user_id: authedUser?.id || null,
+        name: cleanName,
+        email: cleanEmail,
+        company: sanitizeSingleLine(company, 140),
+        subject: sanitizeSingleLine(subject || 'General Inquiry', 160),
+        message: cleanMessage,
+      });
+
+      res.status(201).json({
+        ok: true,
+        ticketId: ticket.ticket_code,
+        subject: ticket.subject,
+        company: ticket.company,
+        receivedAt: ticket.created_at,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to submit support request.' });
+    }
+  });
+
+  app.post('/api/auth/login', authLoginLimiter, async (req, res) => {
     try {
       const { email, password } = req.body as { email?: string; password?: string };
       if (!email || !password) {
@@ -259,24 +664,30 @@ async function startServer() {
         return;
       }
       const user = await db.findUserByEmail(email);
-      if (!user || !user.is_active) {
+      if (!user) {
         res.status(401).json({ error: 'Invalid credentials.' });
         return;
       }
       const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-      const passcodeMatch = Boolean(envPasscode && user.role === 'owner' && password === envPasscode);
+      const passcodeMatch = Boolean(envPasscode && user.platform_role === 'super_admin' && password === envPasscode);
       if (!passcodeMatch && !verifyPassword(password, user.password_hash)) {
         res.status(401).json({ error: 'Invalid credentials.' });
+        return;
+      }
+      if (!user.is_active || user.status === 'suspended') {
+        res.status(403).json({ error: 'This account has been suspended. Contact support for assistance.' });
         return;
       }
 
       const { rawToken, tokenHash } = generateSessionToken();
       const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
       await db.createSession(user.id, user.organization_id, tokenHash, expiresAt);
+      const workspaces = await db.listUserWorkspaces(user.id);
 
       res.json({
         token: rawToken,
         user: toSafeUser(user),
+        workspaces,
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Sign-in failed.' });
@@ -293,7 +704,168 @@ async function startServer() {
   });
 
   app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
-    res.json({ user: toSafeUser(req.user!) });
+    const workspaces = await db.listUserWorkspaces(req.user!.id);
+    res.json({ user: toSafeUser(req.user!), workspaces });
+  });
+
+  // ===== Account Lifecycle & Multi-Workspace Switching =====
+  app.get('/api/account/profile', requireAuth, async (req: AuthedRequest, res) => {
+    const [workspaces, subscription] = await Promise.all([
+      db.listUserWorkspaces(req.user!.id),
+      db.getSubscription(req.user!.organization_id),
+    ]);
+    res.json({
+      user: toSafeUser(req.user!),
+      workspaces,
+      subscription,
+      transactionalConfigured: getTransactionalEmailStatus().configured,
+    });
+  });
+
+  app.patch('/api/account/profile', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const { full_name, email } = req.body as { full_name?: string; email?: string };
+      const patch: { full_name?: string; email?: string; email_verified?: boolean; email_verified_at?: string | null } = {};
+      if (typeof full_name === 'string') {
+        const clean = sanitizeSingleLine(full_name, 120);
+        if (!clean) {
+          res.status(400).json({ error: 'Full name cannot be empty.' });
+          return;
+        }
+        patch.full_name = clean;
+      }
+      let verificationEmailSent = false;
+      if (typeof email === 'string') {
+        const cleanEmail = email.trim().toLowerCase();
+        if (!isValidEmailFormat(cleanEmail)) {
+          res.status(400).json({ error: 'Enter a valid email address.' });
+          return;
+        }
+        if (cleanEmail !== req.user!.email) {
+          const conflict = await db.findUserByEmail(cleanEmail);
+          if (conflict && conflict.id !== req.user!.id) {
+            res.status(409).json({ error: 'Another account is already using this email address.' });
+            return;
+          }
+          patch.email = cleanEmail;
+          patch.email_verified = false;
+          patch.email_verified_at = null;
+        }
+      }
+
+      const updated = await db.updateUserProfile(req.user!.id, patch);
+      if (!updated) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      if (patch.email) {
+        const { rawToken, tokenHash } = generateSessionToken();
+        await db.createEmailVerificationToken(
+          updated.id,
+          updated.email,
+          tokenHash,
+          new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+        );
+        const dispatch = await sendVerificationEmail({
+          to: updated.email,
+          fullName: updated.full_name,
+          verifyUrl: `${getCanonicalBaseUrl(req)}/?verifyToken=${encodeURIComponent(rawToken)}`,
+        });
+        verificationEmailSent = dispatch.sent;
+      }
+
+      res.json({ user: toSafeUser(updated), verificationEmailSent });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Profile update failed.' });
+    }
+  });
+
+  app.post('/api/account/change-password', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const { currentPassword, newPassword } = req.body as { currentPassword?: string; newPassword?: string };
+      if (!currentPassword || !newPassword || newPassword.length < 8 || newPassword.length > 128) {
+        res.status(400).json({ error: 'Provide your current password and a new password (8–128 characters).' });
+        return;
+      }
+      if (!verifyPassword(currentPassword, req.user!.password_hash)) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+      await db.updateUserPassword(req.user!.id, hashPassword(newPassword));
+      await db.revokeUserSessions(req.user!.id, req.sessionTokenHash);
+      await db.logActivity({
+        organization_id: req.user!.organization_id,
+        actor_id: req.user!.id,
+        entity_type: 'user',
+        entity_id: req.user!.id,
+        action: 'password_changed',
+        summary: `Account password updated by ${req.user!.email}`,
+        level: 'info',
+      });
+      res.json({ ok: true, message: 'Password updated and other active sessions signed out.' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Password change failed.' });
+    }
+  });
+
+  app.delete('/api/account', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const { password } = req.body as { password?: string };
+      if (!password || !verifyPassword(password, req.user!.password_hash)) {
+        res.status(401).json({ error: 'Confirm your current password to delete your account.' });
+        return;
+      }
+      await db.deleteUserAccount(req.user!.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Account deletion failed.' });
+    }
+  });
+
+  app.get('/api/workspaces', requireAuth, async (req: AuthedRequest, res) => {
+    const workspaces = await db.listUserWorkspaces(req.user!.id);
+    res.json({
+      activeWorkspaceId: req.user!.organization_id,
+      workspaces,
+    });
+  });
+
+  app.post('/api/workspaces', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const name = sanitizeSingleLine((req.body as { name?: string })?.name, 120);
+      if (!name) {
+        res.status(400).json({ error: 'Workspace name is required.' });
+        return;
+      }
+      const workspace = await db.createWorkspaceForUser(req.user!.id, name, req.user!.email);
+      const workspaces = await db.listUserWorkspaces(req.user!.id);
+      res.status(201).json({ workspace, workspaces });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create workspace.' });
+    }
+  });
+
+  app.post('/api/workspaces/switch', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const workspaceId = String((req.body as { workspaceId?: string })?.workspaceId || '').trim();
+      if (!workspaceId) {
+        res.status(400).json({ error: 'workspaceId is required.' });
+        return;
+      }
+      const switched = await db.switchActiveSessionWorkspace(req.sessionTokenHash!, req.user!.id, workspaceId);
+      if (!switched) {
+        res.status(403).json({ error: 'You do not have membership access to this workspace.' });
+        return;
+      }
+      const updatedUser = await db.findSessionUser(req.sessionTokenHash!);
+      const workspaces = await db.listUserWorkspaces(req.user!.id);
+      res.json({
+        user: updatedUser ? toSafeUser(updatedUser) : toSafeUser(req.user!),
+        workspaces,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Workspace switch failed.' });
+    }
   });
 
   // ===== Overview & Analytics =====
@@ -397,6 +969,43 @@ async function startServer() {
         classificationCounts[c.classification] = (classificationCounts[c.classification] || 0) + 1;
       }
 
+      const sevenDaysAgoIso = new Date(Date.now() - 7 * 86_400_000).toISOString();
+      const todayPrefix = new Date().toISOString().slice(0, 10);
+      const usageLogs7d = await db.listGeminiUsageLogs(orgId, sevenDaysAgoIso, 2000);
+      const usageToday = usageLogs7d.filter((l) => l.created_at.startsWith(todayPrefix));
+
+      const leadMap = new Map(leads.map((l) => [l.id, l]));
+      const campaignMap = new Map(campaigns.map((c) => [c.id, c]));
+
+      const upcomingFollowups = scheduled
+        .filter((s) => s.status === 'pending')
+        .sort((a, b) => a.scheduled_for_utc.localeCompare(b.scheduled_for_utc))
+        .slice(0, 6)
+        .map((s) => {
+          const lead = leadMap.get(s.lead_id);
+          const camp = campaignMap.get(s.campaign_id);
+          return {
+            id: s.id,
+            lead_name: lead ? `${lead.first_name} ${lead.last_name}`.trim() || lead.company_name || lead.email : 'Prospect',
+            lead_email: lead?.email || '',
+            campaign_name: camp?.name || 'Campaign',
+            step_number: s.step_number,
+            variant_code: s.variant_code,
+            subject: s.subject,
+            scheduled_for_utc: s.scheduled_for_utc,
+          };
+        });
+
+      const recentReplies = conversations.slice(0, 6).map((c) => ({
+        id: c.id,
+        prospect_name: c.prospect_name || c.prospect_email,
+        prospect_email: c.prospect_email,
+        subject: c.subject,
+        classification: c.classification,
+        last_message_at: c.last_message_at,
+        is_read: c.is_read,
+      }));
+
       res.json({
         kpis: {
           totalLeads: leads.length,
@@ -406,6 +1015,7 @@ async function startServer() {
           emailsSent,
           emailsDelivered,
           deliveryFailures: failedEvents.length,
+          repliesReceived: uniqueReplied,
           openRate,
           replyRate,
           positiveReplyRate,
@@ -416,12 +1026,20 @@ async function startServer() {
           totalMailboxes: mailboxes.length,
           scheduledEmails: scheduled.filter((s) => s.status === 'pending').length,
         },
+        aiUsageToday: {
+          requestsToday: usageToday.length,
+          successToday: usageToday.filter((l) => l.status === 'success').length,
+          rateLimits429Today: usageToday.filter((l) => l.status === 'rate_limited').length,
+          total7d: usageLogs7d.length,
+        },
         dailyChart: Array.from(dayBuckets.values()),
         campaignBreakdown,
         mailboxBreakdown,
         variantPerformance,
         classificationBreakdown: Object.entries(classificationCounts).map(([name, value]) => ({ name, value })),
         recentActivity: activity,
+        recentReplies,
+        upcomingFollowups,
         recentJobs: jobs,
         notifications,
         systemHealth: {
@@ -437,7 +1055,239 @@ async function startServer() {
     }
   });
 
-  app.post('/api/analytics/optimize', requireAuth, async (req: AuthedRequest, res) => {
+  app.get('/api/admin/overview', requireAuth, requireSuperAdmin, async (_req: AuthedRequest, res) => {
+    try {
+      const platformOverview = await db.getPlatformAdminOverview();
+      res.json({
+        ...platformOverview,
+        database: getDatabaseStatus(),
+        encryptionConfigured: isEncryptionKeyConfigured(),
+        envGeminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        transactionalEmail: getTransactionalEmailStatus(),
+        oauthReadiness: {
+          googleConfigured: isGoogleOAuthConfigured(),
+          microsoftConfigured: isMicrosoftOAuthConfigured(),
+        },
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load platform admin metrics.' });
+    }
+  });
+
+  app.patch('/api/admin/users/:id/status', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const targetId = String(req.params.id);
+      if (targetId === req.user!.id) {
+        res.status(400).json({ error: 'You cannot suspend your own Super Admin account.' });
+        return;
+      }
+      const { status } = req.body as { status?: 'active' | 'suspended' };
+      if (status !== 'active' && status !== 'suspended') {
+        res.status(400).json({ error: "Status must be 'active' or 'suspended'." });
+        return;
+      }
+      const updated = await db.updateUserAdminStatus(targetId, { status });
+      if (!updated) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      await db.logActivity({
+        organization_id: updated.organization_id,
+        actor_id: req.user!.id,
+        entity_type: 'admin_user',
+        entity_id: updated.id,
+        action: status === 'suspended' ? 'user_suspended' : 'user_reactivated',
+        summary: `Super Admin ${req.user!.email} set user ${updated.email} status to ${status}`,
+        level: status === 'suspended' ? 'warning' : 'info',
+      });
+      res.json({ user: toSafeUser(updated) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update user status.' });
+    }
+  });
+
+  app.patch('/api/admin/workspaces/:id/subscription', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const workspaceId = String(req.params.id);
+      const b = req.body as {
+        plan_tier?: 'starter' | 'growth' | 'agency' | 'byok_preview';
+        status?: 'active' | 'trialing' | 'past_due' | 'suspended' | 'cancelled';
+        monthly_price_cents?: number;
+        lead_limit?: number;
+        mailbox_limit?: number;
+        daily_email_limit?: number;
+      };
+      const updated = await db.updateSubscription(workspaceId, {
+        ...(b.plan_tier ? { plan_tier: b.plan_tier } : {}),
+        ...(b.status ? { status: b.status } : {}),
+        ...(b.monthly_price_cents !== undefined ? { monthly_price_cents: Math.max(0, Number(b.monthly_price_cents)) } : {}),
+        ...(b.lead_limit !== undefined ? { lead_limit: Math.max(10, Number(b.lead_limit)) } : {}),
+        ...(b.mailbox_limit !== undefined ? { mailbox_limit: Math.max(1, Number(b.mailbox_limit)) } : {}),
+        ...(b.daily_email_limit !== undefined ? { daily_email_limit: Math.max(10, Number(b.daily_email_limit)) } : {}),
+      });
+      await db.logActivity({
+        organization_id: workspaceId,
+        actor_id: req.user!.id,
+        entity_type: 'subscription',
+        entity_id: updated.id,
+        action: 'subscription_updated',
+        summary: `Super Admin updated plan to ${updated.plan_tier} (${updated.status})`,
+        level: 'info',
+      });
+      res.json({ subscription: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update workspace subscription.' });
+    }
+  });
+
+  app.patch('/api/admin/support/:id', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const b = req.body as { status?: 'open' | 'in_progress' | 'resolved'; admin_note?: string };
+      const updated = await db.updateSupportTicket(String(req.params.id), {
+        ...(b.status ? { status: b.status } : {}),
+        ...(b.admin_note !== undefined ? { admin_note: sanitizeMultiline(b.admin_note, 1000) } : {}),
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Support ticket not found.' });
+        return;
+      }
+      await db.logActivity({
+        organization_id: updated.organization_id || req.user!.organization_id,
+        actor_id: req.user!.id,
+        entity_type: 'support_ticket',
+        entity_id: updated.id,
+        action: 'support_ticket_updated',
+        summary: `Support ticket ${updated.ticket_code} marked ${updated.status}`,
+        level: 'info',
+      });
+      res.json({ ticket: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update support ticket.' });
+    }
+  });
+
+  app.get('/api/admin/ai-overview', requireAuth, requireSuperAdmin, async (_req: AuthedRequest, res) => {
+    try {
+      const overview = await db.getPlatformAiOverview();
+      res.json({
+        ...overview,
+        managedPoolKeyConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load AI control telemetry.' });
+    }
+  });
+
+  app.put('/api/admin/ai-config', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const b = req.body as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+      if (typeof b.managed_ai_enabled === 'boolean') patch.managed_ai_enabled = b.managed_ai_enabled;
+      if (typeof b.default_model === 'string' && ALLOWED_MODELS.has(b.default_model)) patch.default_model = b.default_model;
+      if (b.default_monthly_credits !== undefined) patch.default_monthly_credits = Math.max(0, Math.floor(Number(b.default_monthly_credits)));
+      if (b.default_daily_credit_limit !== undefined) patch.default_daily_credit_limit = Math.max(1, Math.floor(Number(b.default_daily_credit_limit)));
+      if (b.global_daily_usd_cap_cents !== undefined) patch.global_daily_usd_cap_cents = Math.max(10, Math.floor(Number(b.global_daily_usd_cap_cents)));
+      if (b.global_monthly_usd_cap_cents !== undefined) patch.global_monthly_usd_cap_cents = Math.max(50, Math.floor(Number(b.global_monthly_usd_cap_cents)));
+      if (b.max_output_tokens !== undefined) patch.max_output_tokens = Math.min(8192, Math.max(256, Math.floor(Number(b.max_output_tokens))));
+      if (b.max_input_chars !== undefined) patch.max_input_chars = Math.min(80000, Math.max(2000, Math.floor(Number(b.max_input_chars))));
+      if (b.request_timeout_ms !== undefined) patch.request_timeout_ms = Math.min(60000, Math.max(5000, Math.floor(Number(b.request_timeout_ms))));
+      if (b.max_retries !== undefined) patch.max_retries = Math.min(4, Math.max(0, Math.floor(Number(b.max_retries))));
+
+      if (b.credit_costs && typeof b.credit_costs === 'object') {
+        const cleanCosts: Partial<Record<AiOperationType, number>> = {};
+        const ops: AiOperationType[] = [
+          'quick_email',
+          'three_variations',
+          'followup_sequence',
+          'deep_research',
+          'reply_analysis',
+          'knowledge_embedding',
+          'optimizer',
+          'assistant',
+        ];
+        for (const op of ops) {
+          const val = (b.credit_costs as Record<string, unknown>)[op];
+          if (val !== undefined && Number.isFinite(Number(val))) {
+            cleanCosts[op] = Math.min(50, Math.max(1, Math.floor(Number(val))));
+          }
+        }
+        patch.credit_costs = cleanCosts;
+      }
+
+      const config = await db.updatePlatformAiConfig(patch);
+      await db.logActivity({
+        organization_id: req.user!.organization_id,
+        actor_id: req.user!.id,
+        entity_type: 'platform_ai_config',
+        entity_id: 'default',
+        action: 'ai_config_updated',
+        summary: `Super Admin updated global AI guardrails (managed=${config.managed_ai_enabled}, model=${config.default_model})`,
+        level: 'info',
+      });
+      res.json({ config });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update platform AI config.' });
+    }
+  });
+
+  app.patch('/api/admin/workspaces/:id/ai-limits', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const workspaceId = String(req.params.id);
+      const b = req.body as Record<string, unknown>;
+      const settingsPatch: Record<string, unknown> = {};
+      if (b.ai_mode === 'byok' || b.ai_mode === 'managed') settingsPatch.ai_mode = b.ai_mode;
+      if (typeof b.preferred_model === 'string' && ALLOWED_MODELS.has(b.preferred_model)) {
+        settingsPatch.preferred_model = b.preferred_model;
+      }
+      if (b.monthly_credit_limit !== undefined) settingsPatch.monthly_credit_limit = Math.max(0, Math.floor(Number(b.monthly_credit_limit)));
+      if (b.daily_credit_limit !== undefined) settingsPatch.daily_credit_limit = Math.max(0, Math.floor(Number(b.daily_credit_limit)));
+      if (b.monthly_usd_cap_cents !== undefined) settingsPatch.monthly_usd_cap_cents = Math.max(0, Math.floor(Number(b.monthly_usd_cap_cents)));
+      if (b.daily_usd_cap_cents !== undefined) settingsPatch.daily_usd_cap_cents = Math.max(0, Math.floor(Number(b.daily_usd_cap_cents)));
+      if (typeof b.ai_restricted === 'boolean') settingsPatch.ai_restricted = b.ai_restricted;
+      if (typeof b.restriction_reason === 'string') settingsPatch.restriction_reason = sanitizeSingleLine(b.restriction_reason, 240);
+
+      const settings = await db.updateWorkspaceAiSettings(workspaceId, settingsPatch);
+
+      let balance = await db.getOrCreateCreditBalance(workspaceId);
+      const shouldAdjustBalance =
+        b.allocated_credits !== undefined ||
+        b.bonus_credits !== undefined ||
+        b.used_credits !== undefined ||
+        b.monthly_credit_limit !== undefined;
+
+      if (shouldAdjustBalance) {
+        balance = await db.adjustWorkspaceCreditBalance(workspaceId, {
+          allocated_credits:
+            b.allocated_credits !== undefined
+              ? Number(b.allocated_credits)
+              : b.monthly_credit_limit !== undefined
+              ? Number(b.monthly_credit_limit)
+              : undefined,
+          bonus_credits: b.bonus_credits !== undefined ? Number(b.bonus_credits) : undefined,
+          used_credits: b.used_credits !== undefined ? Number(b.used_credits) : undefined,
+          reason: typeof b.reason === 'string' && b.reason.trim() ? sanitizeSingleLine(b.reason, 200) : 'Super Admin quota update',
+          userId: req.user!.id,
+        });
+      }
+
+      await db.logActivity({
+        organization_id: workspaceId,
+        actor_id: req.user!.id,
+        entity_type: 'workspace_ai_settings',
+        entity_id: workspaceId,
+        action: 'workspace_ai_limits_updated',
+        summary: `Super Admin updated AI controls (mode=${settings.ai_mode}, limit=${settings.monthly_credit_limit}, bonus=${balance.bonus_credits}, restricted=${settings.ai_restricted})`,
+        level: settings.ai_restricted ? 'warning' : 'info',
+      });
+
+      res.json({ settings, balance });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update workspace AI limits.' });
+    }
+  });
+
+  app.post('/api/analytics/optimize', requireAuth, aiEndpointLimiter, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
       const [leads, campaigns, events, conversations, mailboxes] = await Promise.all([
@@ -475,10 +1325,10 @@ async function startServer() {
         }, {}),
       };
 
-      const analysis = await generateCampaignInsights(orgId, snapshot);
+      const analysis = await generateCampaignInsights(orgId, snapshot, { userId: req.user!.id });
       res.json(analysis);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Optimization analysis failed.' });
+      res.status(getErrorStatus(err, 500)).json({ error: err instanceof Error ? err.message : 'Optimization analysis failed.' });
     }
   });
 
@@ -496,10 +1346,10 @@ async function startServer() {
     }
   });
 
-  app.post('/api/learning/run', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/learning/run', requireAuth, aiEndpointLimiter, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
-      const result = await runAutoLearnCycle(orgId);
+      const result = await runAutoLearnCycle(orgId, { userId: req.user!.id });
       const variantStats = await db.getVariantPerformance(orgId);
       const log = await db.logActivity({
         organization_id: orgId,
@@ -513,7 +1363,7 @@ async function startServer() {
       broadcastToOrg(orgId, 'activity:logged', log);
       res.json({ ...result, variantStats });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Auto-learning cycle failed.' });
+      res.status(getErrorStatus(err, 500)).json({ error: err instanceof Error ? err.message : 'Auto-learning cycle failed.' });
     }
   });
 
@@ -668,12 +1518,16 @@ async function startServer() {
     res.json({ lead, research });
   });
 
-  app.post('/api/leads/:id/research', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/leads/:id/research', requireAuth, aiEndpointLimiter, async (req: AuthedRequest, res) => {
     try {
-      const research = await researchLeadWebsite(req.user!.organization_id, String(req.params.id));
+      const force = Boolean((req.body as { force?: boolean } | undefined)?.force);
+      const research = await researchLeadWebsite(req.user!.organization_id, String(req.params.id), {
+        force,
+        userId: req.user!.id,
+      });
       res.json({ research });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Lead research failed.' });
+      res.status(getErrorStatus(err, 400)).json({ error: err instanceof Error ? err.message : 'Lead research failed.' });
     }
   });
 
@@ -863,12 +1717,13 @@ async function startServer() {
     }
   });
 
-  app.post('/api/campaigns/:id/leads/:campaignLeadId/generate', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/campaigns/:id/leads/:campaignLeadId/generate', requireAuth, aiEndpointLimiter, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
       const campaignId = String(req.params.id);
       const campaignLeadId = String(req.params.campaignLeadId);
       const stepNumber = Number(req.body.stepNumber || 1);
+      const mode = (req.body as { mode?: 'quick' | 'variations' } | undefined)?.mode === 'quick' ? 'quick' : 'variations';
 
       const campaign = await db.getCampaign(orgId, campaignId);
       const campLead = await db.getCampaignLead(orgId, campaignLeadId);
@@ -897,18 +1752,69 @@ async function startServer() {
         if (win) previousEmails.push({ step_number: s, subject: win.subject, body: win.body });
       }
 
-      const variations = await generateAndScoreVariations(orgId, {
-        lead,
-        research,
-        campaign,
-        step,
-        previousEmails,
-      });
+      const variations =
+        mode === 'quick'
+          ? await generateQuickEmailDraft(
+              orgId,
+              { lead, research, campaign, step, previousEmails },
+              { userId: req.user!.id }
+            )
+          : await generateAndScoreVariations(
+              orgId,
+              { lead, research, campaign, step, previousEmails },
+              { userId: req.user!.id }
+            );
 
       const saved = await db.saveEmailVariations(orgId, campaignLeadId, stepNumber, variations);
       res.json({ variations: saved });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Copy generation failed.' });
+      res.status(getErrorStatus(err, 500)).json({ error: err instanceof Error ? err.message : 'Copy generation failed.' });
+    }
+  });
+
+  app.post('/api/campaigns/:id/leads/:campaignLeadId/manual-draft', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const campaignLeadId = String(req.params.campaignLeadId);
+      const body = req.body as {
+        stepNumber?: number;
+        subject?: string;
+        body?: string;
+        variantCode?: VariantCode;
+      };
+      const stepNumber = Math.min(4, Math.max(1, Number(body.stepNumber || 1)));
+      const cleanSubject = sanitizeSingleLine(body.subject, 240);
+      const cleanBody = sanitizeMultiline(body.body, 8000);
+      if (!cleanSubject || !cleanBody) {
+        res.status(400).json({ error: 'Subject and email body are required.' });
+        return;
+      }
+
+      const campaign = await db.getCampaign(orgId, campaignId);
+      const campLead = await db.getCampaignLead(orgId, campaignLeadId);
+      if (!campaign || !campLead) {
+        res.status(404).json({ error: 'Campaign or enrolled lead not found.' });
+        return;
+      }
+
+      const vCode: VariantCode =
+        body.variantCode === 'B' || body.variantCode === 'C' ? body.variantCode : 'A';
+      const saved = await db.saveEmailVariations(orgId, campaignLeadId, stepNumber, [
+        {
+          variation_index: 1,
+          variant_code: vCode,
+          angle_name: 'Manual Custom Draft',
+          subject: cleanSubject,
+          body: cleanBody,
+          score: 100,
+          evaluation_notes: 'Written manually without AI (0 credits consumed).',
+          is_selected: true,
+        },
+      ]);
+      res.json({ variations: saved });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save manual email draft.' });
     }
   });
 
@@ -922,7 +1828,178 @@ async function startServer() {
     res.json({ variation: updated });
   });
 
-  // ===== Mailboxes (SpaceMail SMTP/IMAP) =====
+  // ===== Universal Email Providers, Mailboxes & OAuth 2.0 =====
+  app.get('/api/mailboxes/presets', requireAuth, (_req, res) => {
+    res.json({
+      presets: Object.values(GUIDED_PROVIDER_PRESETS),
+      oauth: {
+        googleConfigured: isGoogleOAuthConfigured(),
+        microsoftConfigured: isMicrosoftOAuthConfigured(),
+      },
+    });
+  });
+
+  app.get('/api/oauth/providers', requireAuth, (req: AuthedRequest, res) => {
+    const baseUrl = getCanonicalBaseUrl(req);
+    res.json({
+      google: {
+        configured: isGoogleOAuthConfigured(),
+        callbackUrl: `${baseUrl}/api/oauth/google/callback`,
+      },
+      microsoft: {
+        configured: isMicrosoftOAuthConfigured(),
+        callbackUrl: `${baseUrl}/api/oauth/microsoft/callback`,
+      },
+    });
+  });
+
+  app.post('/api/oauth/google/url', requireAuth, requireAdminOrOwner, oauthEndpointLimiter, async (req: AuthedRequest, res) => {
+    try {
+      if (!isGoogleOAuthConfigured()) {
+        res.status(400).json({
+          error:
+            'Google OAuth is not configured on the server yet. Add GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in environment secrets, or connect via Gmail App Password.',
+        });
+        return;
+      }
+      const redirectUri = `${getCanonicalBaseUrl(req)}/api/oauth/google/callback`;
+      const { rawToken: state, tokenHash } = generateSessionToken();
+      await db.createOAuthState({
+        stateHash: tokenHash,
+        provider: 'google',
+        organizationId: req.user!.organization_id,
+        userId: req.user!.id,
+        redirectUri,
+        expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      });
+      res.json({ url: buildGoogleAuthUrl({ redirectUri, state }), redirectUri });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to initialize Google OAuth flow.' });
+    }
+  });
+
+  app.post('/api/oauth/microsoft/url', requireAuth, requireAdminOrOwner, oauthEndpointLimiter, async (req: AuthedRequest, res) => {
+    try {
+      if (!isMicrosoftOAuthConfigured()) {
+        res.status(400).json({
+          error:
+            'Microsoft OAuth is not configured on the server yet. Add MICROSOFT_OAUTH_CLIENT_ID and MICROSOFT_OAUTH_CLIENT_SECRET in environment secrets.',
+        });
+        return;
+      }
+      const redirectUri = `${getCanonicalBaseUrl(req)}/api/oauth/microsoft/callback`;
+      const { rawToken: state, tokenHash } = generateSessionToken();
+      await db.createOAuthState({
+        stateHash: tokenHash,
+        provider: 'microsoft',
+        organizationId: req.user!.organization_id,
+        userId: req.user!.id,
+        redirectUri,
+        expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      });
+      res.json({ url: buildMicrosoftAuthUrl({ redirectUri, state }), redirectUri });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to initialize Microsoft OAuth flow.' });
+    }
+  });
+
+  app.get(
+    ['/api/oauth/:provider/callback', '/api/oauth/:provider/callback/'],
+    oauthEndpointLimiter,
+    async (req: Request, res: Response) => {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      const providerParam = String(req.params.provider || '').toLowerCase();
+      if (providerParam !== 'google' && providerParam !== 'microsoft') {
+        res.status(400).send(renderOAuthPopupHtml({ ok: false, provider: 'google', error: 'Unsupported OAuth provider.' }));
+        return;
+      }
+      const provider: 'google' | 'microsoft' = providerParam;
+      const errParam = String(req.query.error_description || req.query.error || '').trim();
+      if (errParam) {
+        res.status(400).send(renderOAuthPopupHtml({ ok: false, provider, error: errParam }));
+        return;
+      }
+
+      const code = String(req.query.code || '').trim();
+      const state = String(req.query.state || '').trim();
+      if (!code || !state) {
+        res
+          .status(400)
+          .send(renderOAuthPopupHtml({ ok: false, provider, error: 'Missing OAuth authorization code or state.' }));
+        return;
+      }
+
+      try {
+        const consumed = await db.consumeOAuthState(hashToken(state), provider);
+        if (!consumed) {
+          res
+            .status(400)
+            .send(renderOAuthPopupHtml({ ok: false, provider, error: 'Invalid, expired, or already used OAuth state.' }));
+          return;
+        }
+
+        if (provider === 'google') {
+          const tokens = await exchangeGoogleAuthCode({ code, redirectUri: consumed.redirectUri });
+          const profile = await fetchGoogleUserProfile(tokens.accessToken);
+          const mb = await db.upsertOAuthMailbox(consumed.organizationId, {
+            email: profile.email,
+            displayName: profile.name,
+            provider: 'google_oauth',
+            encryptedAccessToken: encryptSecret(tokens.accessToken),
+            encryptedRefreshToken: tokens.refreshToken ? encryptSecret(tokens.refreshToken) : '',
+            tokenExpiresAt: new Date(Date.now() + tokens.expiresIn * 1000).toISOString(),
+            scopes: tokens.scopes,
+          });
+          await db.logActivity({
+            organization_id: consumed.organizationId,
+            actor_id: consumed.userId,
+            entity_type: 'mailbox',
+            entity_id: mb.id,
+            action: 'oauth_mailbox_connected',
+            summary: `Connected Google OAuth mailbox ${mb.email}`,
+            level: 'info',
+          });
+          broadcastToOrg(consumed.organizationId, 'mailbox:updated', toSafeMailbox(mb));
+          res.send(renderOAuthPopupHtml({ ok: true, provider: 'google', email: mb.email }));
+          return;
+        }
+
+        const tokens = await exchangeMicrosoftAuthCode({ code, redirectUri: consumed.redirectUri });
+        const profile = await fetchMicrosoftUserProfile(tokens.accessToken);
+        const mb = await db.upsertOAuthMailbox(consumed.organizationId, {
+          email: profile.email,
+          displayName: profile.name,
+          provider: 'microsoft_oauth',
+          encryptedAccessToken: encryptSecret(tokens.accessToken),
+          encryptedRefreshToken: tokens.refreshToken ? encryptSecret(tokens.refreshToken) : '',
+          tokenExpiresAt: new Date(Date.now() + tokens.expiresIn * 1000).toISOString(),
+          scopes: tokens.scopes,
+        });
+        await db.logActivity({
+          organization_id: consumed.organizationId,
+          actor_id: consumed.userId,
+          entity_type: 'mailbox',
+          entity_id: mb.id,
+          action: 'oauth_mailbox_connected',
+          summary: `Connected Microsoft OAuth mailbox ${mb.email}`,
+          level: 'info',
+        });
+        broadcastToOrg(consumed.organizationId, 'mailbox:updated', toSafeMailbox(mb));
+        res.send(renderOAuthPopupHtml({ ok: true, provider: 'microsoft', email: mb.email }));
+      } catch (err) {
+        res
+          .status(400)
+          .send(
+            renderOAuthPopupHtml({
+              ok: false,
+              provider,
+              error: err instanceof Error ? err.message : 'OAuth mailbox setup failed.',
+            })
+          );
+      }
+    }
+  );
+
   app.get('/api/mailboxes', requireAuth, async (req: AuthedRequest, res) => {
     const mailboxes = await db.listMailboxes(req.user!.organization_id);
     res.json({ mailboxes: mailboxes.map(toSafeMailbox) });
@@ -935,28 +2012,56 @@ async function startServer() {
       const email = String(b.email || '').trim().toLowerCase();
       const smtpHost = String(b.smtp_host || 'mail.spacemail.com').trim();
       const imapHost = String(b.imap_host || 'mail.spacemail.com').trim();
+      const smtpPort = Number(b.smtp_port || 465);
+      const imapPort = Number(b.imap_port || 993);
       const smtpUser = String(b.smtp_user || email).trim();
       const smtpPass = normalizeMailboxPassword(smtpHost, String(b.smtp_pass || ''));
       const imapUser = String(b.imap_user || email).trim();
       const imapPass = normalizeMailboxPassword(imapHost, String(b.imap_pass || smtpPass));
       const dailyLimit = Math.max(1, Math.min(500, Number(b.daily_limit || 30)));
+      const smtpEncryption = (['ssl', 'starttls', 'none'].includes(String(b.smtp_encryption || ''))
+        ? String(b.smtp_encryption)
+        : smtpPort === 465
+        ? 'ssl'
+        : smtpPort === 587
+        ? 'starttls'
+        : 'none') as EncryptionType;
+      const imapEncryption = (['ssl', 'starttls', 'none'].includes(String(b.imap_encryption || ''))
+        ? String(b.imap_encryption)
+        : imapPort === 993
+        ? 'ssl'
+        : 'starttls') as EncryptionType;
+      const requestedProvider = String(b.provider || '') as MailboxProviderType;
+      const provider =
+        requestedProvider && GUIDED_PROVIDER_PRESETS[requestedProvider]
+          ? requestedProvider
+          : inferMailboxProvider({ provider: '' as MailboxProviderType, connection_type: 'smtp_imap', smtp_host: smtpHost });
 
-      if (!email || !email.includes('@') || !smtpPass) {
+      if (!isValidEmailFormat(email) || !smtpPass) {
         res.status(400).json({ error: 'Valid email address and SMTP / App password are required.' });
         return;
       }
 
       const mb = await db.createMailbox(orgId, {
         email,
-        display_name: String(b.display_name || ''),
+        display_name: sanitizeSingleLine(b.display_name || '', 120),
+        provider,
+        connection_type: 'smtp_imap' as MailboxConnectionType,
+        connection_status: 'connected',
         smtp_host: smtpHost,
-        smtp_port: Number(b.smtp_port || 465),
+        smtp_port: smtpPort,
+        smtp_encryption: smtpEncryption,
         smtp_user: smtpUser,
         smtp_pass_enc: encryptSecret(smtpPass),
         imap_host: imapHost,
-        imap_port: Number(b.imap_port || 993),
+        imap_port: imapPort,
+        imap_encryption: imapEncryption,
         imap_user: imapUser,
         imap_pass_enc: encryptSecret(imapPass),
+        encrypted_access_token: '',
+        encrypted_refresh_token: '',
+        token_expires_at: null,
+        oauth_scopes: [],
         daily_limit: dailyLimit,
         is_enabled: b.is_enabled !== false,
         health_status: 'unverified',
@@ -970,7 +2075,7 @@ async function startServer() {
         entity_type: 'mailbox',
         entity_id: mb.id,
         action: 'mailbox_added',
-        summary: `Connected mailbox ${mb.email} (${mb.smtp_host}:${mb.smtp_port})`,
+        summary: `Connected ${mb.provider} mailbox ${mb.email} (${mb.smtp_host}:${mb.smtp_port})`,
         level: 'info',
       });
       broadcastToOrg(orgId, 'mailbox:updated', toSafeMailbox(mb));
@@ -994,7 +2099,16 @@ async function startServer() {
       const effectiveSmtpHost = b.smtp_host !== undefined ? String(b.smtp_host).trim() : existing.smtp_host;
       const effectiveImapHost = b.imap_host !== undefined ? String(b.imap_host).trim() : existing.imap_host;
       if (b.email !== undefined) patch.email = String(b.email).trim().toLowerCase();
-      if (b.display_name !== undefined) patch.display_name = String(b.display_name);
+      if (b.display_name !== undefined) patch.display_name = sanitizeSingleLine(b.display_name, 120);
+      if (typeof b.provider === 'string' && GUIDED_PROVIDER_PRESETS[b.provider as MailboxProviderType]) {
+        patch.provider = b.provider;
+      }
+      if (typeof b.smtp_encryption === 'string' && ['ssl', 'starttls', 'none'].includes(b.smtp_encryption)) {
+        patch.smtp_encryption = b.smtp_encryption;
+      }
+      if (typeof b.imap_encryption === 'string' && ['ssl', 'starttls', 'none'].includes(b.imap_encryption)) {
+        patch.imap_encryption = b.imap_encryption;
+      }
       if (b.smtp_host !== undefined) patch.smtp_host = effectiveSmtpHost;
       if (b.smtp_port !== undefined) patch.smtp_port = Number(b.smtp_port);
       if (b.smtp_user !== undefined) patch.smtp_user = String(b.smtp_user);
@@ -1032,6 +2146,33 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.post('/api/mailboxes/:id/disconnect', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const mb = await db.getMailbox(orgId, String(req.params.id));
+      if (!mb) {
+        res.status(404).json({ error: 'Mailbox not found.' });
+        return;
+      }
+      const provider = getEmailProvider(mb);
+      await provider.disconnect();
+      const updated = await db.getMailbox(orgId, mb.id);
+      await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'mailbox',
+        entity_id: mb.id,
+        action: 'mailbox_disconnected',
+        summary: `Disconnected mailbox ${mb.email} (${mb.provider})`,
+        level: 'info',
+      });
+      if (updated) broadcastToOrg(orgId, 'mailbox:updated', toSafeMailbox(updated));
+      res.json({ ok: true, mailbox: updated ? toSafeMailbox(updated) : null });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to disconnect mailbox.' });
+    }
+  });
+
   app.post('/api/mailboxes/:id/test', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
@@ -1041,36 +2182,30 @@ async function startServer() {
         return;
       }
 
-      const mode = String((req.body as { mode?: string }).mode || 'both');
-      const smtpPass = decryptSecret(mb.smtp_pass_enc);
-      const imapPass = decryptSecret(mb.imap_pass_enc);
+      const rawMode = String((req.body as { mode?: string }).mode || 'both');
+      const mode: 'both' | 'smtp' | 'imap' = rawMode === 'smtp' || rawMode === 'imap' ? rawMode : 'both';
+      const provider = getEmailProvider(mb);
+      const testRes = await provider.testConnection(mode);
 
-      const smtp = mode === 'imap' ? { ok: true, message: 'Skipped' } : await testSmtpConnection({
-        host: mb.smtp_host,
-        port: mb.smtp_port,
-        user: mb.smtp_user,
-        pass: smtpPass,
-      });
-
-      const imap = mode === 'smtp' ? { ok: true, message: 'Skipped' } : await testImapConnection({
-        host: mb.imap_host,
-        port: mb.imap_port,
-        user: mb.imap_user,
-        pass: imapPass,
-      });
-
-      const healthy = smtp.ok && imap.ok;
-      const errSummary = [!smtp.ok ? `SMTP: ${smtp.message}` : '', !imap.ok ? `IMAP: ${imap.message}` : '']
+      const errSummary = [
+        !testRes.smtp.ok ? `Send/SMTP: ${testRes.smtp.message}` : '',
+        !testRes.imap.ok ? `Read/IMAP: ${testRes.imap.message}` : '',
+      ]
         .filter(Boolean)
         .join(' | ');
 
       const updated = await db.updateMailbox(orgId, mb.id, {
-        health_status: healthy ? 'healthy' : 'error',
+        health_status: testRes.healthy ? 'healthy' : 'error',
+        connection_status: testRes.healthy
+          ? 'connected'
+          : /expired|refresh/i.test(errSummary)
+          ? 'token_expired'
+          : 'error',
         last_checked_at: new Date().toISOString(),
         last_error: errSummary,
       });
 
-      if (!healthy) {
+      if (!testRes.healthy) {
         await sendDiscordNotification(orgId, {
           type: 'mailbox_error',
           title: `Mailbox Health Check Failed: ${mb.email}`,
@@ -1079,7 +2214,12 @@ async function startServer() {
       }
 
       broadcastToOrg(orgId, 'mailbox:updated', updated ? toSafeMailbox(updated) : {});
-      res.json({ healthy, smtp, imap, mailbox: updated ? toSafeMailbox(updated) : null });
+      res.json({
+        healthy: testRes.healthy,
+        smtp: testRes.smtp,
+        imap: testRes.imap,
+        mailbox: updated ? toSafeMailbox(updated) : null,
+      });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Mailbox connection test failed.' });
     }
@@ -1096,7 +2236,7 @@ async function startServer() {
       const result = await pollMailboxImap(orgId, mb);
       res.json({ ok: true, ...result });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'IMAP sync failed.' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Mailbox sync failed.' });
     }
   });
 
@@ -1114,23 +2254,24 @@ async function startServer() {
         bodyText?: string;
       };
       const recipient = (toEmail || '').trim().toLowerCase();
-      if (!recipient || !recipient.includes('@')) {
+      if (!isValidEmailFormat(recipient)) {
         res.status(400).json({ error: 'Provide a valid recipient email address for the test send.' });
         return;
       }
 
-      const sendRes = await sendMailViaSmtp({
+      const sendRes = await sendMailViaProvider({
         mailbox: mb,
         toEmail: recipient,
-        subject: (subject || '').trim() || `GLIDE AI Delivery Test from ${mb.email}`,
+        subject: sanitizeSingleLine(subject, 200) || `GLIDE Delivery Test from ${mb.email}`,
         bodyText:
-          (bodyText || '').trim() ||
-          `Hello,\n\nThis is a live delivery test sent from ${mb.email} via GLIDE AI (${mb.smtp_host}:${mb.smtp_port}).\n\nIf you received this message cleanly, your sender mailbox is ready for outreach.`,
+          sanitizeMultiline(bodyText, 4000) ||
+          `Hello,\n\nThis is a live delivery test sent from ${mb.email} via GLIDE (${mb.provider}).\n\nIf you received this message cleanly, your sender mailbox is ready for outreach.`,
       });
 
       const todayPrefix = new Date().toISOString().slice(0, 10);
       const updated = await db.updateMailbox(orgId, mb.id, {
         health_status: 'healthy',
+        connection_status: 'connected',
         last_checked_at: new Date().toISOString(),
         last_error: '',
         sent_today: (mb.last_reset_date === todayPrefix ? mb.sent_today : 0) + 1,
@@ -1225,7 +2366,7 @@ async function startServer() {
       const lastInbound = [...existingMsgs].reverse().find((m) => m.direction === 'inbound') || existingMsgs[existingMsgs.length - 1];
       const replySubject = subject?.trim() || (conv.subject.startsWith('Re:') ? conv.subject : `Re: ${conv.subject}`);
 
-      const sendRes = await sendMailViaSmtp({
+      const sendRes = await sendMailViaProvider({
         mailbox,
         toEmail: conv.prospect_email,
         subject: replySubject,
@@ -1312,7 +2453,7 @@ async function startServer() {
         chunk_count: 0,
       });
       try {
-        await indexKnowledgeEntry(orgId, entry.id);
+        await indexKnowledgeEntry(orgId, entry.id, { userId: req.user!.id });
       } catch {
         // Entry saved even if Gemini embedding fails
       }
@@ -1332,7 +2473,7 @@ async function startServer() {
         return;
       }
       try {
-        await indexKnowledgeEntry(orgId, updated.id);
+        await indexKnowledgeEntry(orgId, updated.id, { userId: req.user!.id });
       } catch {
         // ignore embedding error
       }
@@ -1350,24 +2491,26 @@ async function startServer() {
 
   app.post('/api/knowledge/:id/reindex', requireAuth, async (req: AuthedRequest, res) => {
     try {
-      const chunks = await indexKnowledgeEntry(req.user!.organization_id, String(req.params.id));
+      const chunks = await indexKnowledgeEntry(req.user!.organization_id, String(req.params.id), { userId: req.user!.id });
       res.json({ ok: true, chunks });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Reindexing failed.' });
+      res.status(getErrorStatus(err, 500)).json({ error: err instanceof Error ? err.message : 'Reindexing failed.' });
     }
   });
 
-  app.post('/api/knowledge/search', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/knowledge/search', requireAuth, aiEndpointLimiter, async (req: AuthedRequest, res) => {
     try {
       const { query } = req.body as { query?: string };
       if (!query?.trim()) {
         res.status(400).json({ error: 'Search query is required.' });
         return;
       }
-      const results = await retrieveRelevantKnowledge(req.user!.organization_id, query.trim(), 5);
+      const results = await retrieveRelevantKnowledge(req.user!.organization_id, query.trim(), 5, {
+        userId: req.user!.id,
+      });
       res.json({ results });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Semantic search failed.' });
+      res.status(getErrorStatus(err, 500)).json({ error: err instanceof Error ? err.message : 'Semantic search failed.' });
     }
   });
 
@@ -1436,7 +2579,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/agents/:id/test', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/agents/:id/test', requireAuth, aiEndpointLimiter, async (req: AuthedRequest, res) => {
     try {
       const {
         model,
@@ -1465,6 +2608,7 @@ async function startServer() {
       }
       const output = await testAgentPrompt({
         organizationId: req.user!.organization_id,
+        userId: req.user!.id,
         agentId: String(req.params.id),
         model,
         fallbackModel: fallback_model,
@@ -1478,11 +2622,11 @@ async function startServer() {
       });
       res.json({ output });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Agent test execution failed.' });
+      res.status(getErrorStatus(err, 500)).json({ error: err instanceof Error ? err.message : 'Agent test execution failed.' });
     }
   });
 
-  app.post('/api/agents/:id/verify-model', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/agents/:id/verify-model', requireAuth, aiEndpointLimiter, async (req: AuthedRequest, res) => {
     try {
       const { model, fallback_model } = req.body as { model?: string; fallback_model?: string };
       const agents = await db.listAgentsWithConfigs(req.user!.organization_id);
@@ -1866,7 +3010,7 @@ async function startServer() {
   });
 
   // ===== Settings, Integrations & Team =====
-  app.get('/api/settings', requireAuth, async (req: AuthedRequest, res) => {
+  app.get('/api/settings', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
     const orgId = req.user!.organization_id;
     const [settings, teamUsers, geminiReady] = await Promise.all([
       db.getSettings(orgId),
@@ -1893,7 +3037,7 @@ async function startServer() {
     });
   });
 
-  app.put('/api/settings', requireAuth, async (req: AuthedRequest, res) => {
+  app.put('/api/settings', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
       const b = req.body as Record<string, unknown>;
@@ -1916,7 +3060,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/settings/test-discord', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/settings/test-discord', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
     const orgId = req.user!.organization_id;
     const { webhookUrl } = req.body as { webhookUrl?: string };
     if (webhookUrl?.trim()) {
@@ -1924,13 +3068,13 @@ async function startServer() {
     }
     const result = await sendDiscordNotification(orgId, {
       type: 'test',
-      title: 'GLIDE AI Webhook Verified',
+      title: 'GLIDE Webhook Verified',
       message: `Connected by ${req.user!.full_name} (${req.user!.email}). Interested replies and system alerts will appear here in real time.`,
     });
     res.json(result);
   });
 
-  app.post('/api/settings/test-firecrawl', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/settings/test-firecrawl', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
       const { apiKey } = req.body as { apiKey?: string };
@@ -1945,7 +3089,110 @@ async function startServer() {
     }
   });
 
-  app.post('/api/settings/supabase', requireAuth, async (req: AuthedRequest, res) => {
+  // ===== Hybrid AI Engine Settings & Credits =====
+  app.get('/api/ai/settings', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const [settings, balance, platformCfg, keys, usageSummary, recentTransactions] = await Promise.all([
+        db.getWorkspaceAiSettings(orgId),
+        db.getOrCreateCreditBalance(orgId),
+        db.getPlatformAiConfig(),
+        db.listGeminiKeys(orgId),
+        db.getWorkspaceAiUsageSummary(orgId),
+        db.listCreditTransactions(orgId, 25),
+      ]);
+
+      res.json({
+        settings,
+        balance,
+        managedAiAvailable: Boolean(platformCfg.managed_ai_enabled && process.env.GEMINI_API_KEY?.trim()),
+        byokKeysCount: keys.filter((k) => k.is_enabled).length,
+        usageToday: usageSummary.usageToday,
+        usageMonth: usageSummary.usageMonth,
+        creditCosts: platformCfg.credit_costs,
+        allowedModels: Array.from(ALLOWED_MODELS),
+        recentTransactions,
+        recentUsage: usageSummary.recentUsage,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load AI engine settings.' });
+    }
+  });
+
+  app.put('/api/ai/mode', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { ai_mode, preferred_model } = req.body as {
+        ai_mode?: AiUsageMode;
+        preferred_model?: string;
+      };
+
+      if (ai_mode !== 'byok' && ai_mode !== 'managed') {
+        res.status(400).json({ error: "ai_mode must be 'byok' or 'managed'." });
+        return;
+      }
+      if (preferred_model !== undefined && !ALLOWED_MODELS.has(preferred_model)) {
+        res.status(400).json({ error: `Model '${preferred_model}' is not supported.` });
+        return;
+      }
+
+      const platformCfg = await db.getPlatformAiConfig();
+      if (ai_mode === 'managed' && !platformCfg.managed_ai_enabled) {
+        res.status(403).json({ error: 'GLIDE Managed AI is currently disabled by platform administration.' });
+        return;
+      }
+
+      const settings = await db.updateWorkspaceAiSettings(orgId, {
+        ai_mode,
+        ...(preferred_model ? { preferred_model } : {}),
+      });
+
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'workspace_ai_settings',
+        entity_id: orgId,
+        action: 'ai_mode_changed',
+        summary: `Switched AI engine mode to ${settings.ai_mode} (model: ${settings.preferred_model})`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ settings });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update AI engine mode.' });
+    }
+  });
+
+  // ===== Modular Web Crawler Diagnostics & Testing =====
+  app.get('/api/crawler/status', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const firecrawlKey = await getFirecrawlApiKey(req.user!.organization_id);
+      const diagnostics = await getCrawlerDiagnostics(firecrawlKey);
+      res.json(diagnostics);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to inspect crawler status.' });
+    }
+  });
+
+  app.post('/api/crawler/test', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { provider } = req.body as {
+        provider?: 'auto' | 'crawl4ai' | 'jina' | 'native' | 'firecrawl';
+      };
+      const firecrawlKey = await getFirecrawlApiKey(orgId);
+      const result = await testCrawlerConnection({
+        organizationId: orgId,
+        provider: provider || 'auto',
+        firecrawlKey,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, message: err instanceof Error ? err.message : 'Crawler test failed.' });
+    }
+  });
+
+  app.post('/api/settings/supabase', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
     try {
       const { supabaseUrl, supabaseSecretKey } = req.body as {
         supabaseUrl?: string;
@@ -1964,32 +3211,30 @@ async function startServer() {
     }
   });
 
-  app.get('/api/settings/supabase-schema', requireAuth, async (_req, res) => {
+  app.get('/api/settings/supabase-schema', requireAuth, requireAdminOrOwner, async (_req, res) => {
     const schemaPath = path.resolve(process.cwd(), 'supabase', 'schema.sql');
     const sql = fs.existsSync(schemaPath) ? fs.readFileSync(schemaPath, 'utf8') : '';
     res.json({ sql });
   });
 
-  app.post('/api/team/users', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/team/users', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
     try {
-      if (req.user!.role === 'member') {
-        res.status(403).json({ error: 'Only owners or admins can invite team members.' });
-        return;
-      }
       const { fullName, email, password, role } = req.body as {
         fullName?: string;
         email?: string;
         password?: string;
         role?: 'admin' | 'member';
       };
-      if (!fullName?.trim() || !email?.includes('@') || !password || password.length < 8) {
-        res.status(400).json({ error: 'Provide full name, valid email, and password (min 8 chars).' });
+      const cleanName = sanitizeSingleLine(fullName, 120);
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!cleanName || !isValidEmailFormat(cleanEmail) || !password || password.length < 8 || password.length > 128) {
+        res.status(400).json({ error: 'Provide full name, valid email, and password (8–128 chars).' });
         return;
       }
       const created = await db.createTeamUser({
         organization_id: req.user!.organization_id,
-        full_name: fullName.trim(),
-        email: email.trim().toLowerCase(),
+        full_name: cleanName,
+        email: cleanEmail,
         role: role === 'admin' ? 'admin' : 'member',
         password_hash: hashPassword(password),
       });
@@ -2000,6 +3245,10 @@ async function startServer() {
           email: created.email,
           full_name: created.full_name,
           role: created.role,
+          workspace_role: created.workspace_role,
+          platform_role: created.platform_role,
+          status: created.status,
+          email_verified: created.email_verified,
           is_active: created.is_active,
           last_login_at: created.last_login_at,
           created_at: created.created_at,

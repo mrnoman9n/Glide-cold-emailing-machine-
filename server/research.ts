@@ -1,4 +1,11 @@
 import { runResearchAnalysis } from './ai.ts';
+import {
+  crawlWebsiteWithFallback,
+  FirecrawlProvider,
+  getCrawlerDiagnostics,
+  testCrawlerConnection,
+} from './crawlers/index.ts';
+import type { CrawlerProviderMode } from './crawlers/types.ts';
 import { decryptSecret, validateExternalHttpUrl } from './crypto.ts';
 import { db } from './db.ts';
 import { sendDiscordNotification } from './discord.ts';
@@ -12,103 +19,23 @@ export async function getFirecrawlApiKey(organizationId: string): Promise<string
   return process.env.FIRECRAWL_API_KEY?.trim() || '';
 }
 
-async function firecrawlMap(apiKey: string, url: string): Promise<string[]> {
-  const res = await fetch('https://api.firecrawl.dev/v1/map', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      url,
-      limit: 12,
-      includeSubdomains: false,
-    }),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Firecrawl map failed (${res.status}): ${text.slice(0, 200)}`);
-  }
-  const data = (await res.json()) as { success?: boolean; links?: string[] };
-  return Array.isArray(data.links) ? data.links : [url];
-}
-
-async function firecrawlScrape(apiKey: string, url: string): Promise<{ url: string; markdown: string }> {
-  const res = await fetch('https://api.firecrawl.dev/v1/scrape', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      url,
-      formats: ['markdown'],
-      onlyMainContent: true,
-    }),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Firecrawl scrape failed (${res.status}): ${text.slice(0, 200)}`);
-  }
-  const json = (await res.json()) as {
-    success?: boolean;
-    data?: { markdown?: string; metadata?: { sourceURL?: string } };
-  };
-  return {
-    url: json.data?.metadata?.sourceURL || url,
-    markdown: (json.data?.markdown || '').trim(),
-  };
-}
-
-function selectRelevantUrls(baseUrl: string, discovered: string[]): string[] {
-  const priorityKeywords = ['service', 'about', 'contact', 'repair', 'install', 'hvac', 'plumb', 'roof', 'electr', 'emergency', 'book', 'schedule'];
-  const unique = Array.from(new Set([baseUrl, ...discovered])).filter((u) => {
-    try {
-      validateExternalHttpUrl(u);
-      return !/\.(pdf|jpg|jpeg|png|gif|svg|webp|mp4|zip)$/i.test(u);
-    } catch {
-      return false;
-    }
-  });
-
-  const scored = unique.map((u) => {
-    const lower = u.toLowerCase();
-    let score = u === baseUrl ? 100 : 0;
-    for (const kw of priorityKeywords) {
-      if (lower.includes(kw)) score += 10;
-    }
-    return { url: u, score };
-  });
-
-  return scored
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 4)
-    .map((s) => s.url);
-}
-
 export async function testFirecrawlConnection(apiKey: string): Promise<{ ok: boolean; message: string }> {
-  if (!apiKey.trim()) {
-    return { ok: false, message: 'Firecrawl API key is missing.' };
-  }
-  const res = await fetch('https://api.firecrawl.dev/v1/scrape', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey.trim()}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      url: 'https://example.com',
-      formats: ['markdown'],
-    }),
-  });
-  if (!res.ok) {
-    const txt = await res.text();
-    return { ok: false, message: `Firecrawl returned ${res.status}: ${txt.slice(0, 160)}` };
-  }
-  return { ok: true, message: 'Firecrawl API key verified and scraping is operational.' };
+  const provider = new FirecrawlProvider();
+  const res = await provider.testConnection({ firecrawlKey: apiKey });
+  return { ok: res.ok, message: res.message };
 }
 
-export async function researchLeadWebsite(organizationId: string, leadId: string): Promise<LeadResearch> {
+export { getCrawlerDiagnostics, testCrawlerConnection };
+
+export async function researchLeadWebsite(
+  organizationId: string,
+  leadId: string,
+  options: {
+    force?: boolean;
+    userId?: string | null;
+    preferredProvider?: CrawlerProviderMode;
+  } = {}
+): Promise<LeadResearch> {
   const lead = await db.getLead(organizationId, leadId);
   if (!lead) throw new Error('Lead not found.');
   if (!lead.website) {
@@ -119,59 +46,91 @@ export async function researchLeadWebsite(organizationId: string, leadId: string
   const parsedUrl = validateExternalHttpUrl(lead.website);
   const targetUrl = parsedUrl.toString();
 
+  // Reuse recent cached research when not forcing a fresh crawl (saves crawler & AI credits)
+  if (!options.force) {
+    const existingForLead = await db.getLeadResearch(organizationId, leadId);
+    if (
+      existingForLead &&
+      lead.research_status === 'completed' &&
+      existingForLead.company_overview.trim() &&
+      Date.now() - new Date(existingForLead.updated_at).getTime() < 7 * 24 * 3600_000
+    ) {
+      return existingForLead;
+    }
+
+    const domainCached = await db.findCachedLeadResearchByWebsite(organizationId, parsedUrl.hostname, 72);
+    if (domainCached) {
+      const cloned = await db.upsertLeadResearch(organizationId, leadId, {
+        company_overview: domainCached.company_overview,
+        main_services: domainCached.main_services,
+        target_audience: domainCached.target_audience,
+        business_positioning: domainCached.business_positioning,
+        website_observations: domainCached.website_observations,
+        operational_challenges: domainCached.operational_challenges,
+        bottleneck_hypotheses: domainCached.bottleneck_hypotheses,
+        opportunities: domainCached.opportunities,
+        personalization_angles: domainCached.personalization_angles,
+        recommended_framework: domainCached.recommended_framework,
+        recommended_reason: domainCached.recommended_reason,
+        verified_facts: domainCached.verified_facts,
+        unknown_fields: domainCached.unknown_fields,
+        confidence_score: domainCached.confidence_score,
+        source_urls: domainCached.source_urls,
+        raw_markdown: domainCached.raw_markdown,
+        crawl_provider: domainCached.crawl_provider ? `${domainCached.crawl_provider}:cached` : 'cached',
+        content_hash: domainCached.content_hash || '',
+      });
+      await db.updateLead(organizationId, leadId, { research_status: 'completed' });
+      broadcastToOrg(organizationId, 'lead:researched', { leadId, research: cloned });
+      return cloned;
+    }
+  }
+
   await db.updateLead(organizationId, leadId, { research_status: 'researching' });
   broadcastToOrg(organizationId, 'lead:updated', { leadId, research_status: 'researching' });
 
   try {
     const firecrawlKey = await getFirecrawlApiKey(organizationId);
-    if (!firecrawlKey) {
-      throw new Error('Firecrawl API key is not configured. Add FIRECRAWL_API_KEY in environment secrets or Settings.');
-    }
+    const crawlResult = await crawlWebsiteWithFallback(targetUrl, {
+      organizationId,
+      preferredProvider: options.preferredProvider,
+      maxPages: Math.max(1, Math.min(10, Number(process.env.CRAWL_MAX_PAGES || 5))),
+      timeoutMs: Math.max(3000, Math.min(30000, Number(process.env.CRAWL_TIMEOUT_MS || 15000))),
+      firecrawlKey,
+    });
 
-    let discoveredLinks: string[] = [targetUrl];
-    try {
-      discoveredLinks = await firecrawlMap(firecrawlKey, targetUrl);
-    } catch {
-      discoveredLinks = [targetUrl];
-    }
-
-    const pagesToCrawl = selectRelevantUrls(targetUrl, discoveredLinks);
-    const scrapedPages: Array<{ url: string; markdown: string }> = [];
-
-    for (const pageUrl of pagesToCrawl) {
-      try {
-        const page = await firecrawlScrape(firecrawlKey, pageUrl);
-        if (page.markdown) scrapedPages.push(page);
-      } catch {
-        // Continue with other pages if a single subpage fails
+    // If page content hash matches existing research for this lead, avoid redundant LLM spend
+    if (!options.force) {
+      const existing = await db.getLeadResearch(organizationId, leadId);
+      if (existing && existing.content_hash && existing.content_hash === crawlResult.contentHash && existing.company_overview.trim()) {
+        await db.updateLead(organizationId, leadId, { research_status: 'completed' });
+        broadcastToOrg(organizationId, 'lead:researched', { leadId, research: existing });
+        return existing;
       }
     }
-
-    if (scrapedPages.length === 0) {
-      throw new Error(`Firecrawl could not extract readable content from ${targetUrl}.`);
-    }
-
-    const combinedMarkdown = scrapedPages
-      .map((p) => `### SOURCE: ${p.url}\n\n${p.markdown}`)
-      .join('\n\n---\n\n');
 
     const analysis = await runResearchAnalysis(
       organizationId,
       lead,
-      scrapedPages.map((p) => p.url),
-      combinedMarkdown
+      crawlResult.sourceUrls,
+      crawlResult.combinedMarkdown,
+      { userId: options.userId }
     );
 
-    const saved = await db.upsertLeadResearch(organizationId, leadId, analysis);
+    const saved = await db.upsertLeadResearch(organizationId, leadId, {
+      ...analysis,
+      crawl_provider: crawlResult.providerUsed,
+      content_hash: crawlResult.contentHash,
+    });
     await db.updateLead(organizationId, leadId, { research_status: 'completed' });
 
     const log = await db.logActivity({
       organization_id: organizationId,
-      actor_id: null,
+      actor_id: options.userId || null,
       entity_type: 'lead',
       entity_id: leadId,
       action: 'research_completed',
-      summary: `Researched ${lead.company_name || lead.email} (${saved.source_urls.length} pages, confidence ${saved.confidence_score}%)`,
+      summary: `Researched ${lead.company_name || lead.email} via ${crawlResult.providerUsed} (${saved.source_urls.length} pages, confidence ${saved.confidence_score}%)`,
       level: 'info',
     });
 
@@ -184,7 +143,7 @@ export async function researchLeadWebsite(organizationId: string, leadId: string
     await db.updateLead(organizationId, leadId, { research_status: 'failed' });
     const log = await db.logActivity({
       organization_id: organizationId,
-      actor_id: null,
+      actor_id: options.userId || null,
       entity_type: 'lead',
       entity_id: leadId,
       action: 'research_failed',

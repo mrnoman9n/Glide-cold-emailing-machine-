@@ -9,6 +9,7 @@ import type {
   SuppressionRecord,
   VariantPerformance,
 } from '../types.ts';
+import { EmptyState, PageHeader, ui } from './ui/Primitives.tsx';
 
 export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
   const [optimizing, setOptimizing] = useState(false);
@@ -91,45 +92,37 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-white tracking-tight">Analytics, API Telemetry & Optimization</h1>
-          <p className="text-sm text-slate-400 mt-0.5">
-            Real delivery, reply, A/B copy performance, Gemini API key telemetry, and AI Optimization diagnostics.
-          </p>
-        </div>
-        <div className="flex items-center gap-2.5">
-          <button
-            onClick={runAutoLearn}
-            disabled={runningAutoLearn}
-            className="px-3.5 py-2 text-xs font-medium bg-[#0B101E] hover:bg-slate-800 border border-slate-700/80 disabled:opacity-50 text-slate-200 rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0"
-          >
-            <Brain className="w-3.5 h-3.5 text-blue-400" />
-            <span>{runningAutoLearn ? 'Learning from Data...' : 'Run Auto-Learn Cycle'}</span>
-          </button>
-          <button
-            onClick={runAnalysis}
-            disabled={optimizing}
-            className="px-3.5 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>{optimizing ? 'Running Optimization Agent...' : 'Run Optimization Analysis'}</span>
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        title="Analytics, API Telemetry & Optimization"
+        description="Real delivery, reply, A/B copy performance, Gemini API key telemetry, and AI Optimization diagnostics."
+        actions={
+          <>
+            <button type="button" onClick={runAutoLearn} disabled={runningAutoLearn} className={ui.btnSecondary}>
+              <Brain className="w-3.5 h-3.5 text-[#5554D4]" />
+              <span>{runningAutoLearn ? 'Learning from Data...' : 'Run Auto-Learn Cycle'}</span>
+            </button>
+            <button type="button" onClick={runAnalysis} disabled={optimizing} className={ui.btnPrimary}>
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{optimizing ? 'Running Optimization Agent...' : 'Run Optimization Analysis'}</span>
+            </button>
+          </>
+        }
+      />
 
       {(insights || errMsg) && (
-        <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-3">
-          <h2 className="text-sm font-semibold text-white">{insights?.headline || 'Optimization Diagnostics'}</h2>
+        <div className={`${ui.card} p-5 space-y-3`}>
+          <h2 className="text-sm font-semibold text-[#0F172A] dark:text-white">
+            {insights?.headline || 'Optimization Diagnostics'}
+          </h2>
           {errMsg ? (
-            <p className="text-xs text-rose-400">{errMsg}</p>
+            <p className="text-xs text-rose-600 dark:text-rose-400">{errMsg}</p>
           ) : (
-            <div className="divide-y divide-slate-800/70">
+            <div className={ui.tableDivider}>
               {insights?.insights.map((ins, i) => (
                 <div key={i} className="py-3 grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-                  <div className="text-blue-400 font-medium">{ins.area}</div>
-                  <div className="text-slate-300 leading-relaxed">{ins.finding}</div>
-                  <div className="text-slate-400 leading-relaxed">{ins.recommendation}</div>
+                  <div className="text-[#2671F9] font-semibold">{ins.area}</div>
+                  <div className="text-[#0F172A] dark:text-slate-300 leading-relaxed">{ins.finding}</div>
+                  <div className="text-[#575353] dark:text-slate-400 leading-relaxed">{ins.recommendation}</div>
                 </div>
               ))}
             </div>
@@ -138,80 +131,81 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
       )}
 
       {/* Gemini API Usage & Rate-Limit Dashboard */}
-      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-5">
+      <div className={`${ui.card} p-5 space-y-5`}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4 text-blue-400" />
-            <h2 className="text-sm font-semibold text-white">Gemini API Usage Dashboard</h2>
+            <Activity className="w-4 h-4 text-[#2671F9]" />
+            <h2 className="text-sm font-semibold text-[#0F172A] dark:text-white">Gemini API Usage Dashboard</h2>
           </div>
-          <span className="text-[11px] font-mono text-slate-400">
+          <span className="text-[11px] font-mono text-[#575353] dark:text-slate-400">
             Source: Local App Telemetry (Last 7 days: {geminiUsage?.summary.total7d ?? 0} requests)
           </span>
         </div>
 
-        {/* Honest Telemetry vs Google-Reported Quota Notice */}
-        <div className="flex items-start gap-2.5 text-xs bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 text-slate-300">
-          <Info className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
+        <div className={`flex items-start gap-2.5 text-xs ${ui.subtleCard} p-3.5 text-[#575353] dark:text-slate-300`}>
+          <Info className="w-4 h-4 text-[#2671F9] shrink-0 mt-0.5" />
           <div className="leading-relaxed">
-            <span className="font-medium text-white">Local Tracked Usage vs Google Quota: </span>
+            <span className="font-semibold text-[#0F172A] dark:text-white">Local Tracked Usage vs Google Quota: </span>
             {geminiUsage?.quotaInfo.explanation ||
-              'Counts reflect requests tracked by GLIDE AI. Google Gemini Developer API responses do not return remaining RPM/RPD quota headers.'}
+              'Counts reflect requests tracked by GLIDE. Google Gemini Developer API responses do not return remaining RPM/RPD quota headers.'}
           </div>
         </div>
 
         {/* KPI Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
-          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
-            <div className="text-slate-400">Requests Today</div>
-            <div className="text-lg font-mono tabular-nums font-semibold text-white mt-1">
+          <div className={`${ui.subtleCard} p-3.5`}>
+            <div className="text-[#575353] dark:text-slate-400">Requests Today</div>
+            <div className="text-lg font-mono tabular-nums font-bold text-[#0F172A] dark:text-white mt-1">
               {geminiUsage?.summary.requestsToday ?? 0}
             </div>
           </div>
-          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
-            <div className="text-slate-400">Successful Today</div>
-            <div className="text-lg font-mono tabular-nums font-semibold text-emerald-400 mt-1">
+          <div className={`${ui.subtleCard} p-3.5`}>
+            <div className="text-[#575353] dark:text-slate-400">Successful Today</div>
+            <div className="text-lg font-mono tabular-nums font-bold text-[#0F766E] dark:text-emerald-400 mt-1">
               {geminiUsage?.summary.successToday ?? 0}
             </div>
           </div>
-          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
-            <div className="text-slate-400">Failed Today</div>
-            <div className="text-lg font-mono tabular-nums font-semibold text-rose-400 mt-1">
+          <div className={`${ui.subtleCard} p-3.5`}>
+            <div className="text-[#575353] dark:text-slate-400">Failed Today</div>
+            <div className="text-lg font-mono tabular-nums font-bold text-rose-600 dark:text-rose-400 mt-1">
               {geminiUsage?.summary.failedToday ?? 0}
             </div>
           </div>
-          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
-            <div className="text-slate-400">429 Rate Limits</div>
-            <div className="text-lg font-mono tabular-nums font-semibold text-amber-400 mt-1">
+          <div className={`${ui.subtleCard} p-3.5`}>
+            <div className="text-[#575353] dark:text-slate-400">429 Rate Limits</div>
+            <div className="text-lg font-mono tabular-nums font-bold text-[#FEA00A] mt-1">
               {geminiUsage?.summary.rateLimits429Today ?? 0}
             </div>
           </div>
-          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
-            <div className="text-slate-400">Avg Latency</div>
-            <div className="text-lg font-mono tabular-nums font-semibold text-slate-200 mt-1">
+          <div className={`${ui.subtleCard} p-3.5`}>
+            <div className="text-[#575353] dark:text-slate-400">Avg Latency</div>
+            <div className="text-lg font-mono tabular-nums font-bold text-[#2671F9] mt-1">
               {geminiUsage?.summary.avgLatencyMsToday ?? 0}ms
             </div>
           </div>
-          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
-            <div className="text-slate-400">Remaining Quota</div>
-            <div className="text-xs font-mono font-medium text-slate-400 mt-2">
+          <div className={`${ui.subtleCard} p-3.5`}>
+            <div className="text-[#575353] dark:text-slate-400">Remaining Quota</div>
+            <div className="text-xs font-mono font-medium text-[#575353] dark:text-slate-400 mt-2">
               Not exposed by API
             </div>
           </div>
         </div>
 
-        {/* Breakdowns: By Agent, By Model, By Google Cloud Project */}
+        {/* Breakdowns */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
-          <div className="border border-slate-800/70 rounded-lg p-3.5 bg-[#060913]/60">
-            <div className="font-semibold text-slate-200 mb-2.5">Requests by AI Agent</div>
+          <div className={`${ui.subtleCard} p-3.5`}>
+            <div className="font-semibold text-[#0F172A] dark:text-slate-200 mb-2.5">Requests by AI Agent</div>
             {!geminiUsage?.byAgent.length ? (
-              <div className="text-slate-500 py-4 text-center">No agent calls recorded yet.</div>
+              <div className="text-[#575353] dark:text-slate-500 py-4 text-center">No agent calls recorded yet.</div>
             ) : (
-              <div className="divide-y divide-slate-800/60">
+              <div className={ui.tableDivider}>
                 {geminiUsage.byAgent.map((a) => (
                   <div key={a.agent_slug} className="py-2 flex items-center justify-between gap-2">
-                    <span className="font-mono text-slate-300 capitalize">{a.agent_slug.replace(/_/g, ' ')}</span>
-                    <span className="font-mono tabular-nums text-slate-200">
-                      {a.requests_today} today · <span className="text-slate-400">{a.total_7d} 7d</span>
+                    <span className="font-mono text-[#0F172A] dark:text-slate-300 capitalize">
+                      {a.agent_slug.replace(/_/g, ' ')}
+                    </span>
+                    <span className="font-mono tabular-nums text-[#0F172A] dark:text-slate-200">
+                      {a.requests_today} today · <span className="text-[#575353] dark:text-slate-400">{a.total_7d} 7d</span>
                     </span>
                   </div>
                 ))}
@@ -219,17 +213,17 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
             )}
           </div>
 
-          <div className="border border-slate-800/70 rounded-lg p-3.5 bg-[#060913]/60">
-            <div className="font-semibold text-slate-200 mb-2.5">Requests by Model</div>
+          <div className={`${ui.subtleCard} p-3.5`}>
+            <div className="font-semibold text-[#0F172A] dark:text-slate-200 mb-2.5">Requests by Model</div>
             {!geminiUsage?.byModel.length ? (
-              <div className="text-slate-500 py-4 text-center">No model usage recorded yet.</div>
+              <div className="text-[#575353] dark:text-slate-500 py-4 text-center">No model usage recorded yet.</div>
             ) : (
-              <div className="divide-y divide-slate-800/60">
+              <div className={ui.tableDivider}>
                 {geminiUsage.byModel.map((m) => (
                   <div key={m.model} className="py-2 flex items-center justify-between gap-2">
-                    <span className="font-mono text-blue-400 truncate">{m.model}</span>
-                    <span className="font-mono tabular-nums text-slate-200 shrink-0">
-                      {m.requests_today} today · <span className="text-amber-400">{m.rate_limits_today} 429</span>
+                    <span className="font-mono text-[#2671F9] truncate">{m.model}</span>
+                    <span className="font-mono tabular-nums text-[#0F172A] dark:text-slate-200 shrink-0">
+                      {m.requests_today} today · <span className="text-[#FEA00A]">{m.rate_limits_today} 429</span>
                     </span>
                   </div>
                 ))}
@@ -237,17 +231,20 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
             )}
           </div>
 
-          <div className="border border-slate-800/70 rounded-lg p-3.5 bg-[#060913]/60">
-            <div className="font-semibold text-slate-200 mb-2.5">Requests by Google Cloud Project</div>
+          <div className={`${ui.subtleCard} p-3.5`}>
+            <div className="font-semibold text-[#0F172A] dark:text-slate-200 mb-2.5">
+              Requests by Google Cloud Project
+            </div>
             {!geminiUsage?.byProject.length ? (
-              <div className="text-slate-500 py-4 text-center">No project usage recorded yet.</div>
+              <div className="text-[#575353] dark:text-slate-500 py-4 text-center">No project usage recorded yet.</div>
             ) : (
-              <div className="divide-y divide-slate-800/60">
+              <div className={ui.tableDivider}>
                 {geminiUsage.byProject.map((p) => (
                   <div key={p.project} className="py-2 flex items-center justify-between gap-2">
-                    <span className="font-mono text-slate-300 truncate">{p.project}</span>
-                    <span className="font-mono tabular-nums text-slate-200 shrink-0">
-                      {p.requests_today} today · <span className="text-rose-400">{p.failed_today} err</span>
+                    <span className="font-mono text-[#0F172A] dark:text-slate-300 truncate">{p.project}</span>
+                    <span className="font-mono tabular-nums text-[#0F172A] dark:text-slate-200 shrink-0">
+                      {p.requests_today} today ·{' '}
+                      <span className="text-rose-600 dark:text-rose-400">{p.failed_today} err</span>
                     </span>
                   </div>
                 ))}
@@ -257,10 +254,10 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
         </div>
 
         {/* Per-Key Usage Table */}
-        <div className="overflow-x-auto border border-slate-800/70 rounded-lg">
+        <div className="overflow-x-auto border border-[#E5E8EA] dark:border-slate-800/70 rounded-lg">
           <table className="w-full text-left text-xs">
             <thead>
-              <tr className="border-b border-slate-800/80 text-slate-400 bg-[#060913]/70">
+              <tr className={`${ui.tableHeader} bg-[#FAFAFB] dark:bg-[#060913]/70`}>
                 <th className="py-2.5 px-3 font-medium">API Key</th>
                 <th className="py-2.5 px-3 font-medium">Project</th>
                 <th className="py-2.5 px-3 font-medium">Status</th>
@@ -271,10 +268,10 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                 <th className="py-2.5 px-3 font-medium text-right">429s</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/60">
+            <tbody className={ui.tableDivider}>
               {!geminiUsage?.byKey.length ? (
                 <tr>
-                  <td colSpan={8} className="py-6 text-center text-slate-500">
+                  <td colSpan={8} className="py-6 text-center text-[#575353] dark:text-slate-500">
                     No Gemini API keys configured yet.
                   </td>
                 </tr>
@@ -282,23 +279,35 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                 geminiUsage.byKey.map((k) => (
                   <tr key={k.id}>
                     <td className="py-2.5 px-3">
-                      <span className="font-medium text-slate-200">{k.name}</span>
-                      <span className="font-mono text-slate-500 ml-2">{k.key_hint}</span>
+                      <span className="font-semibold text-[#0F172A] dark:text-slate-200">{k.name}</span>
+                      <span className="font-mono text-[#575353] dark:text-slate-500 ml-2">{k.key_hint}</span>
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-400">{k.google_cloud_project}</td>
-                    <td className="py-2.5 px-3 capitalize text-slate-300">
+                    <td className="py-2.5 px-3 font-mono text-[#575353] dark:text-slate-400">
+                      {k.google_cloud_project}
+                    </td>
+                    <td className="py-2.5 px-3 capitalize text-[#0F172A] dark:text-slate-300">
                       {k.status.replace('_', ' ')}
                       {k.active_cooldowns.length > 0 && (
-                        <span className="text-amber-400 ml-1.5 font-mono text-[11px]">
+                        <span className="text-[#FEA00A] ml-1.5 font-mono text-[11px]">
                           ({k.active_cooldowns.length} cooldown)
                         </span>
                       )}
                     </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200">{k.requests_today}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300">{k.total_requests}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400">{k.success_count}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-rose-400">{k.error_count}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-400">{k.rate_limit_count}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F172A] dark:text-slate-200">
+                      {k.requests_today}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#575353] dark:text-slate-300">
+                      {k.total_requests}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F766E] dark:text-emerald-400">
+                      {k.success_count}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                      {k.error_count}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#FEA00A]">
+                      {k.rate_limit_count}
+                    </td>
                   </tr>
                 ))
               )}
@@ -309,28 +318,31 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Reply Classification Distribution */}
-        <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
-          <h2 className="text-sm font-semibold text-white mb-4">AI Reply Classification Breakdown</h2>
+        <div className={`${ui.card} p-5`}>
+          <h2 className="text-sm font-semibold text-[#0F172A] dark:text-white mb-4">
+            AI Reply Classification Breakdown
+          </h2>
           {!data?.classificationBreakdown.length ? (
-            <div className="py-16 text-center text-xs text-slate-500">
+            <div className="py-16 text-center text-xs text-[#575353] dark:text-slate-500">
               No inbound replies classified yet.
             </div>
           ) : (
             <div className="h-60">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={data.classificationBreakdown}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.1)" vertical={false} />
-                  <XAxis dataKey="name" stroke="#64748b" fontSize={11} tickLine={false} axisLine={false} />
-                  <YAxis stroke="#64748b" fontSize={11} tickLine={false} axisLine={false} allowDecimals={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E5E8EA" strokeOpacity={0.6} vertical={false} />
+                  <XAxis dataKey="name" stroke="#575353" fontSize={11} tickLine={false} axisLine={false} />
+                  <YAxis stroke="#575353" fontSize={11} tickLine={false} axisLine={false} allowDecimals={false} />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#0F1629',
-                      borderColor: 'rgba(148,163,184,0.2)',
+                      backgroundColor: '#0F172A',
+                      borderColor: '#1E293B',
                       borderRadius: '8px',
                       fontSize: '12px',
+                      color: '#F8FAFC',
                     }}
                   />
-                  <Bar dataKey="value" fill="#3B82F6" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="value" fill="#2671F9" radius={[6, 6, 0, 0]} />
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -338,17 +350,17 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
         </div>
 
         {/* Mailbox Performance */}
-        <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
-          <h2 className="text-sm font-semibold text-white mb-4">SpaceMail Mailbox Performance</h2>
+        <div className={`${ui.card} p-5`}>
+          <h2 className="text-sm font-semibold text-[#0F172A] dark:text-white mb-4">Sending Mailbox Performance</h2>
           {!data?.mailboxBreakdown.length ? (
-            <div className="py-16 text-center text-xs text-slate-500">
+            <div className="py-16 text-center text-xs text-[#575353] dark:text-slate-500">
               No mailboxes connected yet.
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead>
-                  <tr className="border-b border-slate-800/80 text-slate-400">
+                  <tr className={ui.tableHeader}>
                     <th className="py-2 font-medium">Mailbox</th>
                     <th className="py-2 font-medium">Health</th>
                     <th className="py-2 font-medium text-right">Today</th>
@@ -356,16 +368,20 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                     <th className="py-2 font-medium text-right">Bounces</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/60">
+                <tbody className={ui.tableDivider}>
                   {data.mailboxBreakdown.map((m) => (
                     <tr key={m.id}>
-                      <td className="py-2.5 font-mono text-slate-200">{m.email}</td>
-                      <td className="py-2.5 capitalize text-slate-400">{m.health_status}</td>
-                      <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">
+                      <td className="py-2.5 font-mono text-[#0F172A] dark:text-slate-200">{m.email}</td>
+                      <td className="py-2.5 capitalize text-[#575353] dark:text-slate-400">{m.health_status}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums text-[#0F172A] dark:text-slate-300">
                         {m.sent_today}/{m.daily_limit}
                       </td>
-                      <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">{m.total_sent}</td>
-                      <td className="py-2.5 text-right font-mono tabular-nums text-rose-400">{m.bounces}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums text-[#0F172A] dark:text-slate-300">
+                        {m.total_sent}
+                      </td>
+                      <td className="py-2.5 text-right font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                        {m.bounces}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -376,17 +392,19 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
       </div>
 
       {/* A/B Copywriting Variant Performance */}
-      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
+      <div className={`${ui.card} p-5`}>
         <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-          <h2 className="text-sm font-semibold text-white">A/B Testing Performance (Variant A vs B vs C)</h2>
-          <span className="text-xs text-slate-400">
+          <h2 className="text-sm font-semibold text-[#0F172A] dark:text-white">
+            A/B Testing Performance (Variant A vs B vs C)
+          </h2>
+          <span className="text-xs text-[#575353] dark:text-slate-400">
             Fed directly into Copywriter + QC Auto-Decision Engine
           </span>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
-              <tr className="border-b border-slate-800/80 text-slate-400">
+              <tr className={ui.tableHeader}>
                 <th className="py-2.5 font-medium">Variant</th>
                 <th className="py-2.5 font-medium">Copywriting Framework</th>
                 <th className="py-2.5 font-medium text-right">Sent</th>
@@ -396,18 +414,24 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                 <th className="py-2.5 font-medium text-right">Bounces</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/60">
+            <tbody className={ui.tableDivider}>
               {(variantStats.length > 0 ? variantStats : data?.variantPerformance || []).map((v) => (
                 <tr key={v.variant_code}>
-                  <td className="py-2.5 font-mono font-semibold text-blue-400">Variant {v.variant_code}</td>
-                  <td className="py-2.5 text-slate-200">{v.framework_name}</td>
-                  <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">{v.sent}</td>
-                  <td className="py-2.5 text-right font-mono tabular-nums text-blue-400">{v.replies}</td>
-                  <td className="py-2.5 text-right font-mono tabular-nums text-slate-200">{v.reply_rate}%</td>
-                  <td className="py-2.5 text-right font-mono tabular-nums text-emerald-400">
+                  <td className="py-2.5 font-mono font-semibold text-[#2671F9]">Variant {v.variant_code}</td>
+                  <td className="py-2.5 text-[#0F172A] dark:text-slate-200">{v.framework_name}</td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-[#0F172A] dark:text-slate-300">
+                    {v.sent}
+                  </td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-[#2671F9]">{v.replies}</td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-[#0F172A] dark:text-slate-200">
+                    {v.reply_rate}%
+                  </td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-[#0F766E] dark:text-emerald-400">
                     {v.positive_replies} ({v.positive_rate}%)
                   </td>
-                  <td className="py-2.5 text-right font-mono tabular-nums text-rose-400">{v.bounces}</td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                    {v.bounces}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -415,26 +439,28 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
         </div>
       </div>
 
-      {/* Auto-Learning Rules & Mistakes Avoided */}
-      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-4">
+      {/* Auto-Learning Rules */}
+      <div className={`${ui.card} p-5 space-y-4`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold text-white">Auto-Learning Memory & Mistakes Avoided</h2>
-            <p className="text-xs text-slate-400 mt-0.5">
+            <h2 className="text-sm font-semibold text-[#0F172A] dark:text-white">
+              Auto-Learning Memory & Mistakes Avoided
+            </h2>
+            <p className="text-xs text-[#575353] dark:text-slate-400 mt-0.5">
               Active rules automatically guide future emails generated by the Copywriter and Quality Control agents.
             </p>
           </div>
-          <span className="text-xs font-mono tabular-nums text-slate-400">
+          <span className="text-xs font-mono tabular-nums text-[#575353] dark:text-slate-400">
             {learnedRules.filter((r) => r.is_active).length} active / {learnedRules.length} total
           </span>
         </div>
 
         {learnedRules.length === 0 ? (
-          <div className="py-8 text-center text-xs text-slate-500">
+          <div className="py-8 text-center text-xs text-[#575353] dark:text-slate-500">
             No auto-learned rules saved yet. Click "Run Auto-Learn Cycle" or collect replies/bounces to train automatically.
           </div>
         ) : (
-          <div className="divide-y divide-slate-800/70">
+          <div className={ui.tableDivider}>
             {learnedRules.map((rule) => (
               <div key={rule.id} className="py-3 flex flex-wrap items-start justify-between gap-4 text-xs">
                 <div className="space-y-1 max-w-3xl">
@@ -442,33 +468,48 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                     <span
                       className={`font-semibold uppercase text-[11px] ${
                         rule.insight_type === 'mistake_to_avoid'
-                          ? 'text-rose-400'
+                          ? 'text-rose-600 dark:text-rose-400'
                           : rule.insight_type === 'winning_pattern'
-                          ? 'text-emerald-400'
-                          : 'text-blue-400'
+                          ? 'text-[#0F766E] dark:text-emerald-400'
+                          : 'text-[#2671F9]'
                       }`}
                     >
                       {rule.insight_type.replace(/_/g, ' ')}
                     </span>
-                    <span className="text-slate-600" aria-hidden="true">·</span>
-                    <span className="font-mono text-slate-400">Scope: {rule.framework_code}</span>
-                    <span className="text-slate-600" aria-hidden="true">·</span>
-                    <span className="font-mono text-slate-400">{rule.confidence}% conf</span>
+                    <span className="text-[#575353]/40 dark:text-slate-600" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="font-mono text-[#575353] dark:text-slate-400">Scope: {rule.framework_code}</span>
+                    <span className="text-[#575353]/40 dark:text-slate-600" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="font-mono text-[#575353] dark:text-slate-400">{rule.confidence}% conf</span>
                   </div>
-                  <div className="text-slate-100 font-medium">{rule.title}</div>
-                  <p className="text-slate-300 leading-relaxed">{rule.rule_text}</p>
+                  <div className="text-[#0F172A] dark:text-slate-100 font-semibold">{rule.title}</div>
+                  <p className="text-[#575353] dark:text-slate-300 leading-relaxed">{rule.rule_text}</p>
                   {rule.evidence_summary && (
-                    <p className="text-slate-500 leading-relaxed">Evidence: {rule.evidence_summary}</p>
+                    <p className="text-[#575353]/80 dark:text-slate-500 leading-relaxed">
+                      Evidence: {rule.evidence_summary}
+                    </p>
                   )}
                 </div>
                 <div className="flex items-center gap-3 shrink-0">
                   <button
+                    type="button"
                     onClick={() => toggleRule(rule)}
-                    className={`font-medium ${rule.is_active ? 'text-emerald-400' : 'text-slate-500 hover:text-slate-300'}`}
+                    className={`font-medium ${
+                      rule.is_active
+                        ? 'text-[#0F766E] dark:text-emerald-400'
+                        : 'text-[#575353] dark:text-slate-500'
+                    }`}
                   >
                     {rule.is_active ? 'Active' : 'Paused'}
                   </button>
-                  <button onClick={() => deleteRule(rule.id)} className="text-slate-500 hover:text-rose-400">
+                  <button
+                    type="button"
+                    onClick={() => deleteRule(rule.id)}
+                    className="text-[#575353] dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400"
+                  >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
@@ -479,15 +520,17 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
       </div>
 
       {/* Campaign Performance Table */}
-      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
-        <h2 className="text-sm font-semibold text-white mb-4">Campaign Breakdown</h2>
+      <div className={`${ui.card} p-5`}>
+        <h2 className="text-sm font-semibold text-[#0F172A] dark:text-white mb-4">Campaign Breakdown</h2>
         {!data?.campaignBreakdown.length ? (
-          <div className="py-10 text-center text-xs text-slate-500">No campaign metrics recorded yet.</div>
+          <div className="py-10 text-center text-xs text-[#575353] dark:text-slate-500">
+            No campaign metrics recorded yet.
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-800/80 text-slate-400">
+                <tr className={ui.tableHeader}>
                   <th className="py-2.5 font-medium">Campaign</th>
                   <th className="py-2.5 font-medium">Status</th>
                   <th className="py-2.5 font-medium text-right">Leads</th>
@@ -498,17 +541,21 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                   <th className="py-2.5 font-medium text-right">Bounces</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60">
+              <tbody className={ui.tableDivider}>
                 {data.campaignBreakdown.map((c) => (
                   <tr key={c.id}>
-                    <td className="py-2.5 text-slate-200 font-medium">{c.name}</td>
-                    <td className="py-2.5 capitalize text-slate-400">{c.status}</td>
+                    <td className="py-2.5 text-[#0F172A] dark:text-slate-200 font-semibold">{c.name}</td>
+                    <td className="py-2.5 capitalize text-[#575353] dark:text-slate-400">{c.status}</td>
                     <td className="py-2.5 text-right font-mono tabular-nums">{c.leadsCount}</td>
                     <td className="py-2.5 text-right font-mono tabular-nums">{c.sent}</td>
                     <td className="py-2.5 text-right font-mono tabular-nums">{c.opens}</td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-blue-400">{c.replies}</td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-emerald-400">{c.positiveReplies}</td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-rose-400">{c.bounces}</td>
+                    <td className="py-2.5 text-right font-mono tabular-nums text-[#2671F9]">{c.replies}</td>
+                    <td className="py-2.5 text-right font-mono tabular-nums text-[#0F766E] dark:text-emerald-400">
+                      {c.positiveReplies}
+                    </td>
+                    <td className="py-2.5 text-right font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                      {c.bounces}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -560,30 +607,21 @@ export function SuppressionPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-white tracking-tight">Suppression & Compliance</h1>
-        <p className="text-sm text-slate-400 mt-0.5">
-          Centralized do-not-contact, bounce, and one-click unsubscribe ledger honoring CAN-SPAM, UK GDPR, and PECR.
-        </p>
-      </div>
+      <PageHeader
+        title="Suppression & Compliance"
+        description="Centralized do-not-contact, bounce, and one-click unsubscribe ledger honoring CAN-SPAM, UK GDPR, and PECR."
+      />
 
-      <form
-        onSubmit={handleAdd}
-        className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 grid grid-cols-1 md:grid-cols-4 gap-3 text-xs"
-      >
+      <form onSubmit={handleAdd} className={`${ui.card} p-5 grid grid-cols-1 md:grid-cols-4 gap-3 text-xs`}>
         <input
           type="email"
           required
           value={email}
           onChange={(e) => setEmail(e.target.value)}
           placeholder="Email or domain contact to suppress..."
-          className="bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
+          className={ui.input}
         />
-        <select
-          value={reason}
-          onChange={(e) => setReason(e.target.value as typeof reason)}
-          className="bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
-        >
+        <select value={reason} onChange={(e) => setReason(e.target.value as typeof reason)} className={ui.input}>
           <option value="do_not_contact">Do Not Contact</option>
           <option value="unsubscribe">Unsubscribe</option>
           <option value="bounce">Hard Bounce</option>
@@ -593,32 +631,28 @@ export function SuppressionPage() {
           value={notes}
           onChange={(e) => setNotes(e.target.value)}
           placeholder="Compliance audit note (optional)"
-          className="bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
+          className={ui.input}
         />
-        <button
-          type="submit"
-          className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded-lg inline-flex items-center justify-center gap-2 whitespace-nowrap"
-        >
+        <button type="submit" className={ui.btnPrimary}>
           <Plus className="w-3.5 h-3.5" />
           <span>Add Global Suppression</span>
         </button>
       </form>
 
-      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg overflow-hidden">
+      <div className={`${ui.card} overflow-hidden`}>
         {loading ? (
-          <div className="p-6 text-xs text-slate-400">Loading suppression records...</div>
+          <div className="p-6 text-xs text-[#575353] dark:text-slate-400">Loading suppression records...</div>
         ) : records.length === 0 ? (
-          <div className="py-14 text-center space-y-2">
-            <ShieldBan className="w-5 h-5 text-slate-500 mx-auto" />
-            <p className="text-xs text-slate-400">
-              No suppressed addresses recorded yet. Unsubscribes and bounces are added automatically.
-            </p>
-          </div>
+          <EmptyState
+            icon={ShieldBan}
+            title="No suppressed addresses recorded yet"
+            description="Unsubscribes and hard bounces are logged here automatically to protect sender reputation."
+          />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-800/80 text-slate-400">
+                <tr className={ui.tableHeader}>
                   <th className="py-3 px-4 font-medium">Email</th>
                   <th className="py-3 px-3 font-medium">Scope</th>
                   <th className="py-3 px-3 font-medium">Reason</th>
@@ -627,17 +661,25 @@ export function SuppressionPage() {
                   <th className="py-3 px-4 font-medium text-right">Recorded</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60">
+              <tbody className={ui.tableDivider}>
                 {records.map((r) => (
-                  <tr key={r.id}>
-                    <td className="py-3 px-4 font-mono text-white">{r.email}</td>
-                    <td className="py-3 px-3 capitalize text-slate-400">{r.scope}</td>
-                    <td className="py-3 px-3 capitalize text-rose-400">{r.reason.replace(/_/g, ' ')}</td>
-                    <td className="py-3 px-3 text-slate-400">{r.source}</td>
-                    <td className="py-3 px-3 text-slate-400 max-w-xs truncate">{r.notes || '—'}</td>
-                    <td className="py-3 px-4 text-right font-mono text-slate-500">
+                  <tr key={r.id} className={ui.rowHover}>
+                    <td className="py-3 px-4 font-mono text-[#0F172A] dark:text-white font-medium">{r.email}</td>
+                    <td className="py-3 px-3 capitalize text-[#575353] dark:text-slate-400">{r.scope}</td>
+                    <td className="py-3 px-3 capitalize text-rose-600 dark:text-rose-400 font-medium">
+                      {r.reason.replace(/_/g, ' ')}
+                    </td>
+                    <td className="py-3 px-3 text-[#575353] dark:text-slate-400">{r.source}</td>
+                    <td className="py-3 px-3 text-[#575353] dark:text-slate-400 max-w-xs truncate">
+                      {r.notes || '—'}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-[#575353] dark:text-slate-500">
                       <span className="mr-3">{new Date(r.created_at).toLocaleDateString()}</span>
-                      <button onClick={() => handleDelete(r.id)} className="text-slate-500 hover:text-rose-400">
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(r.id)}
+                        className="text-[#575353] dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400"
+                      >
                         <Trash2 className="w-3.5 h-3.5 inline" />
                       </button>
                     </td>

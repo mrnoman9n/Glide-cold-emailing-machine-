@@ -1,14 +1,86 @@
 export type PageKey =
   | 'overview'
   | 'leads'
+  | 'ai_research'
   | 'campaigns'
-  | 'inbox'
+  | 'sequences'
   | 'mailboxes'
+  | 'inbox'
+  | 'ai_assistant'
   | 'knowledge'
   | 'agents'
+  | 'templates'
   | 'analytics'
   | 'suppression'
-  | 'settings';
+  | 'team'
+  | 'integrations'
+  | 'subscription'
+  | 'settings'
+  | 'support'
+  | 'admin_dashboard'
+  | 'admin_users'
+  | 'admin_subscriptions'
+  | 'admin_revenue'
+  | 'admin_usage'
+  | 'admin_monitoring'
+  | 'admin_support'
+  | 'admin_settings';
+
+export type WorkspaceRole = 'workspace_owner' | 'workspace_member';
+export type PlatformRole = 'super_admin' | 'user';
+export type UserAccountStatus = 'active' | 'suspended';
+
+export type MailboxProviderType =
+  | 'google_oauth'
+  | 'microsoft_oauth'
+  | 'gmail_app'
+  | 'spacemail'
+  | 'zoho'
+  | 'fastmail'
+  | 'titan'
+  | 'yahoo'
+  | 'icloud'
+  | 'custom_smtp';
+
+export type MailboxConnectionType = 'oauth2' | 'smtp_imap';
+export type MailboxConnectionStatus = 'connected' | 'disconnected' | 'error' | 'token_expired';
+export type EncryptionType = 'ssl' | 'starttls' | 'none';
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  role: WorkspaceRole;
+}
+
+export interface SubscriptionRecord {
+  id: string;
+  organization_id: string;
+  plan_tier: 'starter' | 'growth' | 'agency' | 'byok_preview';
+  status: 'active' | 'trialing' | 'past_due' | 'suspended' | 'cancelled';
+  monthly_price_cents: number;
+  lead_limit: number;
+  mailbox_limit: number;
+  daily_email_limit: number;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface SupportTicket {
+  id: string;
+  organization_id: string | null;
+  user_id: string | null;
+  ticket_code: string;
+  name: string;
+  email: string;
+  company: string;
+  subject: string;
+  message: string;
+  status: 'open' | 'in_progress' | 'resolved';
+  admin_note: string;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface SafeUser {
   id: string;
@@ -16,6 +88,11 @@ export interface SafeUser {
   email: string;
   full_name: string;
   role: 'owner' | 'admin' | 'member';
+  workspace_role: WorkspaceRole;
+  platform_role: PlatformRole;
+  status: UserAccountStatus;
+  email_verified: boolean;
+  email_verified_at: string | null;
   organization_name: string;
   created_at: string;
 }
@@ -68,22 +145,31 @@ export interface SafeMailbox {
   id: string;
   email: string;
   display_name: string;
+  provider: MailboxProviderType;
+  connection_type: MailboxConnectionType;
+  connection_status: MailboxConnectionStatus;
   smtp_host: string;
   smtp_port: number;
+  smtp_encryption: EncryptionType;
   smtp_user: string;
   imap_host: string;
   imap_port: number;
+  imap_encryption: EncryptionType;
   imap_user: string;
+  oauth_scopes: string[];
   daily_limit: number;
   sent_today: number;
   total_sent: number;
+  replies_received: number;
   last_reset_date: string;
+  last_sync_at: string | null;
   is_enabled: boolean;
   health_status: 'healthy' | 'unverified' | 'error' | 'disabled';
   last_checked_at: string | null;
   last_error: string;
   has_smtp_password: boolean;
   has_imap_password: boolean;
+  has_oauth_tokens: boolean;
 }
 
 export interface Campaign {
@@ -256,6 +342,7 @@ export interface OverviewResponse {
     emailsSent: number;
     emailsDelivered: number;
     deliveryFailures: number;
+    repliesReceived?: number;
     openRate: number;
     replyRate: number;
     positiveReplyRate: number;
@@ -265,6 +352,12 @@ export interface OverviewResponse {
     activeMailboxes: number;
     totalMailboxes: number;
     scheduledEmails: number;
+  };
+  aiUsageToday?: {
+    requestsToday: number;
+    successToday: number;
+    rateLimits429Today: number;
+    total7d: number;
   };
   dailyChart: Array<{ date: string; sent: number; opens: number; replies: number; bounces: number }>;
   campaignBreakdown: Array<{
@@ -300,6 +393,25 @@ export interface OverviewResponse {
     level: 'info' | 'warning' | 'error';
     created_at: string;
   }>;
+  recentReplies?: Array<{
+    id: string;
+    prospect_name: string;
+    prospect_email: string;
+    subject: string;
+    classification: string;
+    last_message_at: string;
+    is_read: boolean;
+  }>;
+  upcomingFollowups?: Array<{
+    id: string;
+    lead_name: string;
+    lead_email: string;
+    campaign_name: string;
+    step_number: number;
+    variant_code: VariantCode;
+    subject: string;
+    scheduled_for_utc: string;
+  }>;
   recentJobs: Array<{
     id: string;
     job_type: string;
@@ -323,6 +435,108 @@ export interface OverviewResponse {
     pendingJobs: number;
     failedJobs: number;
   };
+}
+
+export interface AdminOverviewResponse {
+  summary: {
+    totalOrganizations: number;
+    totalUsers: number;
+    activeUsers: number;
+    suspendedUsers: number;
+    verifiedUsers: number;
+    totalLeads: number;
+    totalCampaigns: number;
+    activeCampaigns: number;
+    totalMailboxes: number;
+    emailsSentTotal: number;
+    geminiRequests7d: number;
+    geminiErrors7d: number;
+    pendingJobs: number;
+    failedJobs: number;
+    openSupportTickets: number;
+    monthlyRecurringRevenueCents: number;
+  };
+  organizations: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    created_at: string;
+    users_count: number;
+    leads_count: number;
+    campaigns_count: number;
+    mailboxes_count: number;
+    emails_sent: number;
+    plan_tier: string;
+    subscription_status: string;
+    monthly_price_cents: number;
+  }>;
+  users: Array<{
+    id: string;
+    organization_id: string;
+    organization_name: string;
+    email: string;
+    full_name: string;
+    role: string;
+    workspace_role: WorkspaceRole;
+    platform_role: PlatformRole;
+    status: UserAccountStatus;
+    email_verified: boolean;
+    is_active: boolean;
+    last_login_at: string | null;
+    created_at: string;
+  }>;
+  subscriptions: SubscriptionRecord[];
+  supportTickets: SupportTicket[];
+  recentJobs: Array<{
+    id: string;
+    organization_id: string;
+    job_type: string;
+    status: string;
+    attempts: number;
+    last_error: string;
+    created_at: string;
+  }>;
+  recentUsageLogs: Array<{
+    id: string;
+    key_name: string;
+    google_cloud_project: string;
+    agent_slug: string;
+    model: string;
+    status: string;
+    http_status: number | null;
+    latency_ms: number;
+    error_message: string;
+    created_at: string;
+  }>;
+  recentAuditLogs: Array<{
+    id: string;
+    organization_id: string;
+    actor_id: string | null;
+    entity_type: string;
+    entity_id: string;
+    action: string;
+    summary: string;
+    level: 'info' | 'warning' | 'error';
+    created_at: string;
+  }>;
+  database: {
+    driver: 'sqlite' | 'supabase';
+    supabaseConfigured: boolean;
+    supabaseUrl: string;
+    message: string;
+  };
+  encryptionConfigured: boolean;
+  envGeminiConfigured: boolean;
+  transactionalEmail: {
+    configured: boolean;
+    provider: 'smtp' | 'resend' | 'none';
+    fromEmail: string;
+  };
+  oauthReadiness: {
+    googleConfigured: boolean;
+    microsoftConfigured: boolean;
+  };
+  timestamp: string;
 }
 
 export interface LearningInsight {
@@ -459,3 +673,167 @@ export interface GeminiUsageResponse {
     explanation: string;
   };
 }
+
+export type AiUsageMode = 'byok' | 'managed';
+export type AiOperationType =
+  | 'quick_email'
+  | 'three_variations'
+  | 'followup_sequence'
+  | 'deep_research'
+  | 'reply_analysis'
+  | 'knowledge_embedding'
+  | 'optimizer'
+  | 'assistant';
+
+export interface PlatformAiConfig {
+  id: string;
+  managed_ai_enabled: boolean;
+  default_model: string;
+  default_monthly_credits: number;
+  default_daily_credit_limit: number;
+  global_daily_usd_cap_cents: number;
+  global_monthly_usd_cap_cents: number;
+  max_output_tokens: number;
+  max_input_chars: number;
+  request_timeout_ms: number;
+  max_retries: number;
+  credit_costs: Record<AiOperationType, number>;
+  updated_at: string;
+}
+
+export interface WorkspaceAiSettings {
+  id: string;
+  organization_id: string;
+  ai_mode: AiUsageMode;
+  preferred_model: string;
+  monthly_credit_limit: number;
+  daily_credit_limit: number;
+  monthly_usd_cap_cents: number;
+  daily_usd_cap_cents: number;
+  ai_restricted: boolean;
+  restriction_reason: string;
+  updated_at: string;
+}
+
+export interface WorkspaceCreditBalance {
+  id: string;
+  organization_id: string;
+  period_month: string;
+  allocated_credits: number;
+  bonus_credits: number;
+  used_credits: number;
+  refunded_credits: number;
+  remaining_credits: number;
+  updated_at: string;
+}
+
+export interface CreditTransaction {
+  id: string;
+  organization_id: string;
+  user_id: string | null;
+  period_month: string;
+  tx_type: 'allocation' | 'deduction' | 'refund' | 'adjustment';
+  credits_delta: number;
+  balance_after: number;
+  operation: string;
+  reference_id: string;
+  reason: string;
+  created_at: string;
+}
+
+export interface AiUsageLedgerRecord {
+  id: string;
+  organization_id: string;
+  user_id: string | null;
+  ai_provider: 'gemini_byok' | 'gemini_managed';
+  ai_mode: AiUsageMode;
+  agent_slug: string;
+  model: string;
+  operation: string;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  credits_consumed: number;
+  estimated_cost_cents: number;
+  status: 'success' | 'failed' | 'refunded';
+  error_message: string;
+  created_at: string;
+}
+
+export interface CustomerAiSettingsResponse {
+  settings: WorkspaceAiSettings;
+  balance: WorkspaceCreditBalance;
+  managedAiAvailable: boolean;
+  byokKeysCount: number;
+  usageToday: {
+    creditsUsed: number;
+    requests: number;
+    tokens: number;
+    estimatedCostCents: number;
+  };
+  usageMonth: {
+    creditsUsed: number;
+    requests: number;
+    tokens: number;
+    estimatedCostCents: number;
+  };
+  creditCosts: Record<AiOperationType, number>;
+  allowedModels: string[];
+  recentTransactions: CreditTransaction[];
+  recentUsage: AiUsageLedgerRecord[];
+}
+
+export interface AdminAiOverviewResponse {
+  config: PlatformAiConfig;
+  summary: {
+    totalRequests30d: number;
+    managedRequests30d: number;
+    byokRequests30d: number;
+    failedRequests30d: number;
+    refundedRequests30d: number;
+    totalTokens30d: number;
+    totalEstimatedCostCents30d: number;
+    todayEstimatedCostCents: number;
+    totalCreditsConsumed30d: number;
+    activeAiWorkspaces: number;
+  };
+  byOperation: Array<{
+    operation: string;
+    requests: number;
+    credits: number;
+    tokens: number;
+    cost_cents: number;
+    failed: number;
+  }>;
+  byWorkspace: Array<{
+    organization_id: string;
+    organization_name: string;
+    ai_mode: AiUsageMode;
+    preferred_model: string;
+    ai_restricted: boolean;
+    monthly_credit_limit: number;
+    daily_credit_limit: number;
+    allocated_credits: number;
+    bonus_credits: number;
+    used_credits: number;
+    remaining_credits: number;
+    requests_30d: number;
+    tokens_30d: number;
+    cost_cents_30d: number;
+  }>;
+  recentLedger: AiUsageLedgerRecord[];
+}
+
+export interface CrawlerDiagnosticsResponse {
+  providerMode: string;
+  activeChain: string[];
+  maxPagesDefault: number;
+  timeoutMsDefault: number;
+  providers: {
+    crawl4ai: { configured: boolean; mode: string };
+    jina: { configured: boolean; hasApiKey: boolean; callsInLastMinute: number; maxCallsPerMinute: number };
+    native: { configured: boolean; engine: string };
+    firecrawl: { configured: boolean; fallbackEnabled: boolean };
+  };
+}
+
